@@ -14,11 +14,29 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Logs and local runtime state
+*.log
+*.pid
 
 # Local vector DB artifacts
 NL2SQL/rag/chroma_db/
 NL2SQL/rag/chroma_ltm/
 NL2SQL/rag/chroma_rules/
+
+# Local model weights are deployment artifacts, not source code
+NL2SQL/models/
+NL2SQL/hf_models/
+
+# Local archives and generated document exports
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.pdf
 
 # Local rag test scripts
 NL2SQL/rag/test.py
@@ -37,3 +55,5 @@ env/
 # OS files
 .DS_Store
 Thumbs.db
+NL2SQL/evaluation/results/
+NL2SQL/finetune/outputs/

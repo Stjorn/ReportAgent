@@ -110,6 +110,7 @@ ormsgpack==1.10.0
 overrides==7.7.0
 packaging==24.2
 pandas==2.2.3
+peft==0.16.0
 pansi==2024.11.0
 pillow==11.0.0
 platformdirs==4.3.8
@@ -139,6 +140,7 @@ pytz==2025.2
 PyYAML==6.0.2
 referencing==0.36.2
 regex==2024.11.6
+redis==6.2.0
 requests==2.32.4
 requests-oauthlib==2.0.0
 requests-toolbelt==1.0.0

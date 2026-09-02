@@ -35,11 +35,15 @@ SERVICE_PATH = os.getenv("NL2SQL_PATH", "/nl2sql")
 CHROMA_DB_DIR = Path(os.getenv("CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_db")).resolve()
 LTM_CHROMA_DB_DIR = Path(os.getenv("LTM_CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_ltm")).resolve()
 RULES_CHROMA_DB_DIR = Path(os.getenv("RULES_CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_rules")).resolve()
-HF_MODEL_DIR = Path(os.getenv("HF_MODEL_DIR", PACKAGE_ROOT / "hf_models" / "bge-small-zh")).resolve()
+HF_MODEL_DIR = Path(os.getenv("HF_MODEL_DIR", PACKAGE_ROOT / "models" / "bge-small-zh")).resolve()
 
 NEO4J_URI = os.getenv("NEO4J_URI", "")
 NEO4J_USER = os.getenv("NEO4J_USER", "")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
+
+REDIS_URL = os.getenv("REDIS_URL", "")
+MEMORY_TTL_SECONDS = int(os.getenv("NL2SQL_MEMORY_TTL_SECONDS", "1800"))
+MEMORY_MAX_SESSIONS = int(os.getenv("NL2SQL_MEMORY_MAX_SESSIONS", "256"))
 
 
 def ensure_dirs() -> None:

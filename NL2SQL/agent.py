@@ -6,13 +6,23 @@ from langchain_core.tools import tool
 from langchain.agents import initialize_agent
 from langchain.agents import AgentType
 from langchain_core.prompts import ChatPromptTemplate
-from typing import Dict, List
+from typing import List
 
 from sqlalchemy import create_engine
 from sqlalchemy.sql import text
 from tabulate import tabulate
-from NL2SQL.config.settings import BASE_URL, DASHSCOPE_APIKEY, DB_URI, NL2SQL_MODEL
+from NL2SQL.config.settings import (
+    BASE_URL,
+    DASHSCOPE_APIKEY,
+    DB_URI,
+    MEMORY_MAX_SESSIONS,
+    MEMORY_TTL_SECONDS,
+    NL2SQL_MODEL,
+    REDIS_URL,
+)
+from NL2SQL.evaluation.executor import validate_read_only_sql
 from NL2SQL.knowledge_graph.graph_query import SchemaGraphQuery
+from NL2SQL.memory_store import ConversationMemory, create_memory_store
 from NL2SQL.rag.path_config import CHROMA_DB_DIR
 from NL2SQL.rag.retriever import get_field_docs_by_tables, get_rules_by_knowledgecontent, load_retriever
 from NL2SQL.runtime_context import build_hidden_system_context
@@ -22,6 +32,8 @@ __AGENT_INITIALIZED = False
 __AGENT_INIT_LOCK = threading.Lock()
 
 MAX_TOOL_RETURN_CHARS = 5000  # 控制传给 LLM 的结果长度
+
+SCHEMA_TEXT = ""  # 全局 schema，所有 session 共用，启动时加载一次
 
 engine = create_engine(DB_URI)
 retriever = load_retriever(persist_path=str(CHROMA_DB_DIR))
@@ -36,17 +48,17 @@ llm = ChatOpenAI(
 def _init_agent_once():
     """
     仅执行一次：
-    - 读取数据库结构（只从缓存：get_schema()）
-    - 注入到记忆（conversation_memory.set_schema(...)）
+    - 读取数据库结构（只从缓存：get_schema()）到全局 SCHEMA_TEXT
+    - schema 所有 session 共用，不进会话记忆
     """
-    global __AGENT_INITIALIZED
-    schema_info = get_schema()                          # 你已有的函数
-    conversation_memory.set_schema(schema_info)      # 你已有的记忆体
+    global __AGENT_INITIALIZED, SCHEMA_TEXT
+    SCHEMA_TEXT = get_schema()
     __AGENT_INITIALIZED = True
     try:
-        print("[agent] schema 已加载进记忆。")
+        print("[agent] schema 已全局加载。")
     except Exception:
         pass
+
 
 def _ensure_initialized():
     """
@@ -107,8 +119,9 @@ def run_sql_query(query: str):
 @tool
 def execute_sql(sql: str):
     """根据提供的sql语句来执行sql,并返回执行后的结果"""
-    print(sql)
-    result = run_sql_query(sql)
+    safe_sql = validate_read_only_sql(sql)
+    print(safe_sql)
+    result = run_sql_query(safe_sql)
     return _cap(result)
 
 
@@ -187,80 +200,37 @@ user_prompt_continue = """
 """
 
 
-class ConversationMemory:
-    def __init__(self):
-        self.schema_info = ""
-        self.query_reports = []
-
-    def set_schema(self, schema: str):
-        """设置数据库表结构"""
-        self.schema_info = schema
-
-    def extract_report_content(self, agent_response: str) -> str:
-        """从agent回复中提取查询结果内容"""
-        return agent_response
-
-    def add_query_result(self, user_query: str, result_content: str):
-        """添加查询和结果内容"""
-        self.query_reports.append({"query": user_query, "report": result_content})
-
-    def get_history_string(self) -> str:
-        """获取格式化的历史信息"""
-        history_str = ""
-        if self.schema_info:
-            history_str += "### 数据库表结构 ###\n" + self.schema_info + "\n\n"
-        if self.query_reports:
-            history_str += "### 历史查询和结果 ###\n"
-            for i, item in enumerate(self.query_reports, 1):
-                history_str += f"查询{i}: {item['query']}\n查询结果:\n{item['report']}\n\n"
-        return history_str
-
-    def clear(self):
-        """清空历史记录和数据库结构"""
-        self.schema_info = ""
-        self.query_reports = []
-
-    def get_query_results_only(self) -> str:
-        """获取所有查询结果（不包括表结构）"""
-        if not self.query_reports:
-            return "暂无查询结果"
-        result_lines = []
-        for i, item in enumerate(self.query_reports, 1):
-            result_lines.append(f"查询{i}: {item['query']}")
-            result_lines.append(f"查询结果:\n{item['report']}")
-            result_lines.append("\n" + "=" * 50 + "\n")
-        return '\n'.join(result_lines)
-
-    def get_last_n_exchanges(self, n: int = 3) -> str:
-        """获取最近n次查询和结果"""
-        history_str = ""
-        if self.schema_info:
-            history_str += "### 数据库表结构 ###\n" + self.schema_info + "\n\n"
-        if self.query_reports:
-            recent = self.query_reports[-n:]
-            history_str += "### 最近的查询和结果 ###\n"
-            for i, item in enumerate(recent, 1):
-                history_str += f"查询{len(self.query_reports) - len(recent) + i}: {item['query']}\n查询结果:\n{item['report']}\n\n"
-        return history_str
-
-# 全局记忆实例
-conversation_memory = ConversationMemory()
+store = create_memory_store(
+    REDIS_URL,
+    ttl_seconds=MEMORY_TTL_SECONDS,
+    max_sessions=MEMORY_MAX_SESSIONS,
+)
 
 
-def invoke(msg: str, use_full_history: bool = True, max_history: int = 5):
+def _build_history(mem: ConversationMemory, max_history: int = 5) -> str:
+    """拼 prompt 的 history 段：全局 schema（稳定前缀）+ 本 session 最近历史（变化后缀）"""
+    history = ""
+    if SCHEMA_TEXT:
+        history += "### 数据库表结构 ###\n" + SCHEMA_TEXT + "\n\n"
+    history += mem.get_recent_exchanges(max_history)
+    return history
+
+
+
+def invoke_detailed(msg: str, session_id: str = "default", max_history: int = 5) -> dict:
     """
-      执行查询
+      执行查询并返回 LangChain agent 的完整结果（包含 intermediate_steps）。
+
+      该入口供评测和 teacher trace 采集使用；对外服务仍使用 invoke()，保持原返回值兼容。
+
       Args:
           msg: 用户查询需求
-          use_full_history: 是否使用完整历史，False则只使用最近几轮
-          max_history: 最大历史轮数
-      """
+          session_id: 会话标识，用于隔离短期记忆（连续追问复用同一 session_id）
+          max_history: 历史上界，只带最近 n 轮
+    """
     _ensure_initialized()
-    # 获取历史记录（包含表结构和历史查询）
-    if use_full_history:
-        history = conversation_memory.get_history_string()
-    else:
-        history = conversation_memory.get_last_n_exchanges(max_history)
+    mem = store.get(session_id)
+    history = _build_history(mem, max_history)
 
     # 构建隐藏上下文（平台级注入）
     hidden_ctx = build_hidden_system_context(
@@ -275,7 +245,7 @@ def invoke(msg: str, use_full_history: bool = True, max_history: int = 5):
         ("human", user_prompt_continue)
     ]).invoke({"input": msg, "history": history})
 
-    # 提取并保存查询和结果内容
+    # 执行并记录到本 session 的记忆
     result = agent.invoke(prompt)
     # 打印 Agent 调用过程
     print("中间调用步骤 Trace:")
@@ -285,34 +255,37 @@ def invoke(msg: str, use_full_history: bool = True, max_history: int = 5):
         print(f"输出: {observation}")
         print("-" * 40)
 
-        # 打印最终输出，方便调试
     print("\n[最终输出]:")
     print(result['output'])
     print("=" * 50)
 
-    result_content = conversation_memory.extract_report_content(result['output'])
-    conversation_memory.add_query_result(msg, result_content)
-    return result['output']
+    mem.add_query_result(msg, result['output'])
+    store.save(session_id, mem)
+    return result
 
+
+def invoke(msg: str, session_id: str = "default", max_history: int = 5):
+    """执行查询并返回最终自然语言输出。"""
+    return invoke_detailed(msg, session_id=session_id, max_history=max_history)["output"]
 
 
 if __name__ == "__main__":
     print("=== NL2SQL ===")
     print("正在预加载数据库结构...")
+    CLI_SESSION = "cli"
 
     try:
-        # 只从缓存载入；若缓存不存在会抛错，提示你先跑 prewarm_script
-        schema_info = get_schema()
-        conversation_memory.set_schema(schema_info)
+        # 只从缓存载入；若缓存不存在会抛错，提示你先跑预热脚本
+        SCHEMA_TEXT = get_schema()
         __AGENT_INITIALIZED = True
         print("数据库结构加载完成")
-         # ===== 启动时直接显示数据库结构（长文本自动截断） =====
+        # ===== 启动时直接显示数据库结构（长文本自动截断） =====
         SCHEMA_EAGER_MAX_CHARS = 20000  # 可按需调大/调小
         print("\n------ 数据库结构（来自 schema_cache）------")
-        if len(schema_info) <= SCHEMA_EAGER_MAX_CHARS:
-            print(schema_info)
+        if len(SCHEMA_TEXT) <= SCHEMA_EAGER_MAX_CHARS:
+            print(SCHEMA_TEXT)
         else:
-            print(schema_info[:SCHEMA_EAGER_MAX_CHARS] + "\n...（已截断，输入命令 'schema' 查看完整表结构）")
+            print(SCHEMA_TEXT[:SCHEMA_EAGER_MAX_CHARS] + "\n...（已截断，输入命令 'schema' 查看完整表结构）")
             print("-" * 60 + "\n")
     except Exception as e:
         print(f"数据库结构加载失败: {e}")
@@ -328,19 +301,12 @@ if __name__ == "__main__":
             print("退出对话")
             break
         elif user_input.lower() == 'clear':
-            conversation_memory.clear()
-            try:
-                # 如果清空了历史记录，可以重新加载数据库结构
-                # 清空后重新加载（仍然只读缓存）
-                schema_info = get_schema()
-                conversation_memory.set_schema(schema_info)
-                print("历史记录已清空，数据库结构已重新加载")
-            except Exception as e:
-                print(f"清空历史记录成功，但重新加载数据库结构失败: {e}")
+            store.clear(CLI_SESSION)
+            print("历史记录已清空")
             continue
         elif user_input.lower() == 'history':
-            # 显示查询历史
-            history = conversation_memory.get_history_string()
+            mem = store.get(CLI_SESSION)
+            history = _build_history(mem)
             print(history if history else "暂无历史信息")
             continue
         elif not user_input:
@@ -350,9 +316,9 @@ if __name__ == "__main__":
         print("正在处理中，请稍等...")
 
         try:
-            result = invoke(user_input)
+            result = invoke(user_input, session_id=CLI_SESSION)
             print("\n查询结果：")
             print(result)
             print("\n" + "=" * 50 + "\n")
         except Exception as e:
-            print(f"处理过程中出现错误：{e}\n{'=' * 50}\n")
+            print(f"处理过程中出现错误: {e}\n{'=' * 50}\n")

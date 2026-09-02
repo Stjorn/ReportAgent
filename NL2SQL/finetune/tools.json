@@ -1,0 +1,75 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "retrieve_field_docs",
+      "description": "根据表名从知识库检索字段解释。在生成 SQL 前调用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "table_names": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "需要查询字段解释的完整表名列表，例如 dbo.ST_PPTN_R"
+          }
+        },
+        "required": ["table_names"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "find_join_path",
+      "description": "在知识图谱中查找两个字段之间的最短连接路径。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "start_column": {
+            "type": "string",
+            "description": "起点字段，例如 dbo.ST_PPTN_R.STCD"
+          },
+          "end_column": {
+            "type": "string",
+            "description": "终点字段，例如 dbo.ST_STBPRP_B.STCD"
+          }
+        },
+        "required": ["start_column", "end_column"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "execute_sql",
+      "description": "执行一条 SQL Server 只读查询并返回查询结果。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sql": {
+            "type": "string",
+            "description": "符合 SQL Server 语法的 SELECT 或 WITH 查询"
+          }
+        },
+        "required": ["sql"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "retrieve_rules_docs",
+      "description": "根据自然语言查询检索相关业务规则和数据格式要求。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "用户原始需求或需要匹配规则的查询描述"
+          }
+        },
+        "required": ["query"]
+      }
+    }
+  }
+]

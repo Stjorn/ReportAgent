@@ -11,6 +11,7 @@ logging.basicConfig(level=logging.INFO)
 
 class QueryRequest(BaseModel):
     query: str
+    session_id: str | None = None  # 会话标识，用于隔离短期记忆；不传则用 "default"（保持旧行为）
 
 class QueryResponse(BaseModel):
     output: str
@@ -25,9 +26,9 @@ async def nl2sql(req: QueryRequest, request: Request):
         q = (req.query or "").strip()
         if not q:
             raise HTTPException(status_code=400, detail="query is empty")
-        logging.info(f"[nl2sql] input: {q}")
+        logging.info(f"[nl2sql] input: {q} | session_id={req.session_id or 'default'}")
 
-        result = invoke(q)
+        result = invoke(q, session_id=req.session_id or "default")
 
         # --- 统一把返回折叠成字符串 ---
         if isinstance(result, dict):
