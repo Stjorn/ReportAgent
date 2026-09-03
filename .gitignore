@@ -10,19 +10,28 @@
 __pycache__/
 *.py[cod]
 *$py.class
+build/
+dist/
+*.whl
+.eggs/
 
 # Test / tool cache
 .pytest_cache/
 .mypy_cache/
+.pyright/
+.hypothesis/
 .ruff_cache/
 .coverage
+.coverage.*
 coverage.xml
 htmlcov/
+junit.xml
 *.egg-info/
 
 # Logs and local runtime state
 *.log
 *.pid
+wandb/
 
 # Local vector DB artifacts
 NL2SQL/rag/chroma_db/
@@ -33,6 +42,9 @@ NL2SQL/rag/chroma_rules/
 NL2SQL/models/*
 !NL2SQL/models/README.md
 NL2SQL/hf_models/
+*.ckpt
+*.onnx
+*.safetensors
 
 # Local archives and generated document exports
 *.zip
@@ -50,6 +62,7 @@ NL2SQL/rag/test_rag.py
 .venv/
 venv/
 env/
+.conda/
 
 # IDE / editor
 .idea/
