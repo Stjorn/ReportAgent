@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import os
@@ -6,7 +5,6 @@ import sys
 import types
 from pathlib import Path
 from pprint import pprint
-
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -89,8 +87,7 @@ def _print_observation_notes(state1: GraphState, state2: GraphState) -> None:
             print(f"  - {item}")
 
     if not plan:
-        print("- 结果说明: 这版节点2已经没有本地降级。")
-        print("  只要模板缺失、schema 不完整，或者 LLM 没生成有效 queries，plan 就可能为空。")
+        print("- 结果说明: 确定性规划与 LLM 规划均未生成有效查询，请检查输入和模板。")
 
 
 def _print_summary(goal: str, state1: GraphState, state2: GraphState) -> None:
@@ -139,7 +136,7 @@ def _print_summary(goal: str, state1: GraphState, state2: GraphState) -> None:
 def main() -> None:
     print("节点1 + 节点2 真实联调测试")
     print("说明：本脚本不做 mock，直接调用真实节点1和节点2。")
-    print("说明：节点2当前已经移除了本地降级，真实输出会完全反映 LLM + 模板 + schema 的效果。")
+    print("说明：LLM 不可用或输出无效时，节点2会使用确定性查询规划保证流程可继续。")
     print("推荐输入示例：")
     print("- 生成今天的四川省水情日报")
     print("- 生成2026年3月四川省水情月报")

@@ -1,28 +1,64 @@
 # 构建向量知识库
 
-import os
+import hashlib
+import json
 from pathlib import Path
-from sentence_transformers import SentenceTransformer
-from langchain_community.vectorstores import Chroma
-from langchain_core.embeddings import Embeddings
-from langchain.schema import Document
-from NL2SQL.rag.loader import parse_schema_md_by_table, parse_knowledge_from_db
-from NL2SQL.rag.path_config import CHROMA_DB_DIR, HF_MODEL_DIR, RULES_CHROMA_DB_DIR, ensure_dirs
-import shutil
+
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+
+from NL2SQL.rag.loader import parse_knowledge_from_db, parse_schema_md_by_table
+from NL2SQL.rag.path_config import CHROMA_DB_DIR, RULES_CHROMA_DB_DIR, ensure_dirs
+from NL2SQL.rag.retriever import get_embeddings, reset_retriever_caches
 
 ensure_dirs()
-class LocalBGEEmbeddings(Embeddings):
-    def __init__(self, model_name=str(HF_MODEL_DIR)):
-        self.model = SentenceTransformer(model_name)
 
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self.model.encode(texts, show_progress_bar=False).tolist()
 
-    def embed_query(self, text: str) -> list[float]:
-        return self.model.encode(text, show_progress_bar=False).tolist()
+def _document_id(document: Document) -> str:
+    canonical = json.dumps(
+        {"content": document.page_content, "metadata": document.metadata},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalize_document(document: Document) -> Document:
+    metadata = {
+        str(key): value if isinstance(value, (str, int, float, bool)) else str(value)
+        for key, value in document.metadata.items()
+        if value is not None
+    }
+    return Document(page_content=str(document.page_content), metadata=metadata)
+
+
+def _sync_documents(documents: list[Document], persist_path: str) -> Chroma:
+    """Upsert the desired corpus, then remove stale records after a successful write."""
+
+    if not documents:
+        raise ValueError("拒绝用空文档集覆盖现有向量库")
+    normalized_by_id: dict[str, Document] = {}
+    for document in documents:
+        normalized = _normalize_document(document)
+        normalized_by_id[_document_id(normalized)] = normalized
+
+    store = Chroma(
+        persist_directory=str(Path(persist_path).resolve()),
+        embedding_function=get_embeddings(),
+    )
+    desired_ids = list(normalized_by_id)
+    store.add_documents(list(normalized_by_id.values()), ids=desired_ids)
+
+    current_ids = set(store.get(include=[]).get("ids") or [])
+    stale_ids = sorted(current_ids.difference(desired_ids))
+    if stale_ids:
+        store.delete(ids=stale_ids)
+    reset_retriever_caches()
+    return store
 
 def build_chroma_from_md(md_path: str, persist_path: str = str(CHROMA_DB_DIR)):
-    with open(md_path, "r", encoding="utf-8") as f:
+    with open(md_path, encoding="utf-8") as f:
         md_text = f.read()
 
     parsed_docs = parse_schema_md_by_table(md_text)
@@ -31,9 +67,7 @@ def build_chroma_from_md(md_path: str, persist_path: str = str(CHROMA_DB_DIR)):
         for doc in parsed_docs
     ]
 
-    embedding = LocalBGEEmbeddings()
-    db = Chroma.from_documents(documents, embedding, persist_directory=persist_path)
-    db.persist()
+    _sync_documents(documents, persist_path)
     print(f" 本地向量库（按表切分）构建完成，保存路径：{persist_path}")
 
 
@@ -54,17 +88,7 @@ def build_chroma_from_knowledge(persist_path: str = str(RULES_CHROMA_DB_DIR)):
         for doc in knowledge_chunks
     ]
 
-    # 创建嵌入模型
-    embedding = LocalBGEEmbeddings()
-
-    # 构建向量库
-    db = Chroma.from_documents(
-        documents=documents,
-        embedding=embedding,
-        persist_directory=persist_path
-    )
-
-    db.persist()
+    db = _sync_documents(documents, persist_path)
     print(f"Knowledge 向量库构建完成，共处理 {len(documents)} 条知识，保存路径：{persist_path}")
     return db
 

@@ -1,6 +1,7 @@
 # Secrets
 .env
 .env.*
+!/.env.example
 
 # Private docs
 技术文档.md
@@ -17,6 +18,7 @@ __pycache__/
 .coverage
 coverage.xml
 htmlcov/
+*.egg-info/
 
 # Logs and local runtime state
 *.log
@@ -28,7 +30,8 @@ NL2SQL/rag/chroma_ltm/
 NL2SQL/rag/chroma_rules/
 
 # Local model weights are deployment artifacts, not source code
-NL2SQL/models/
+NL2SQL/models/*
+!NL2SQL/models/README.md
 NL2SQL/hf_models/
 
 # Local archives and generated document exports

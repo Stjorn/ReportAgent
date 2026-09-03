@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "report-agent"
+version = "0.2.0"
+description = "Evidence-grounded hydrology report generation and NL2SQL service"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+  "chromadb>=1.0.20,<2",
+  "fastapi>=0.116,<1",
+  "huggingface-hub>=0.33,<1",
+  "langchain>=0.3.26,<0.4",
+  "langchain-community>=0.3.27,<0.4",
+  "langchain-chroma>=0.2.5,<0.3",
+  "langchain-core>=0.3.76,<1",
+  "langchain-openai>=0.3.27,<0.4",
+  "langgraph>=0.6.6,<0.7",
+  "llama-index-core>=0.12,<0.13",
+  "neo4j>=5.28,<6",
+  "openai>=1.95,<2",
+  "py2neo>=2021.2.4",
+  "pymysql>=1.1,<2",
+  "pyodbc>=5.2,<6",
+  "python-dotenv>=1.1,<2",
+  "redis>=6.2,<7",
+  "requests>=2.32,<3",
+  "sentence-transformers>=5,<6",
+  "sqlalchemy>=2.0.41,<3",
+  "sqlglot>=27.27,<28",
+  "tabulate>=0.9,<1",
+  "tzdata>=2025.2; platform_system == 'Windows'",
+  "uvicorn[standard]>=0.35,<1",
+  "websockets>=15,<16",
+]
+
+[project.optional-dependencies]
+training = [
+  "accelerate>=1.8,<2",
+  "peft>=0.16,<0.17",
+  "torch>=2.7,<2.8",
+  "transformers>=4.53,<4.54",
+]
+student-serving = [
+  "sglang>=0.4.9; platform_system != 'Windows'",
+]
+dev = [
+  "coverage>=7.9,<8",
+  "httpx>=0.28,<1",
+  "pytest>=8.4,<9",
+  "ruff>=0.12,<1",
+]
+
+[tool.setuptools]
+py-modules = ["app_settings", "graph", "helper", "node", "report_writer", "state", "template_planner", "websocket_protocol"]
+
+[tool.setuptools.packages.find]
+include = ["NL2SQL*"]
+
+[tool.pytest.ini_options]
+testpaths = ["test", "NL2SQL/evaluation/tests", "NL2SQL/finetune/tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"test/test_node_*.py" = ["E402"]

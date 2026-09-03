@@ -1,14 +1,18 @@
-﻿# -*- coding: utf-8 -*-
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Literal
 
 from openai import OpenAI
 
+from app_settings import (
+    LLM_MAX_RETRIES,
+    LLM_TIMEOUT_SECONDS,
+    MAX_APPENDIX_RESULT_CHARS,
+)
 from state import GraphState
 
 try:
@@ -29,14 +33,18 @@ def _get_llm_client(default_model: str = "qwen3-max") -> tuple[OpenAI, str]:
     - 模型名统一只读取环境变量 MODEL。
     """
     base_url = os.getenv("BASE_URL") or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    api_key = (
-        os.getenv("DASHSCOPE_APIKEY"))
+    api_key = os.getenv("DASHSCOPE_APIKEY")
     if not api_key:
         raise RuntimeError("Missing DASHSCOPE_APIKEY")
 
     model = os.getenv("MODEL") or default_model
 
-    return OpenAI(api_key=api_key, base_url=base_url), model
+    return OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=LLM_TIMEOUT_SECONDS,
+        max_retries=LLM_MAX_RETRIES,
+    ), model
 
 
 def _fmt(d: datetime) -> str:
@@ -44,8 +52,8 @@ def _fmt(d: datetime) -> str:
     return d.strftime("%Y-%m-%d")
 
 
-def resolve_relative_dates(text: str, base: Optional[datetime] = None) -> str:
-    """将少量常见相对日期替换为绝对日期。"""
+def resolve_relative_dates(text: str, base: datetime | None = None) -> str:
+    """将常见的日、周、月相对时间替换为稳定的绝对范围。"""
     if not text:
         return text
 
@@ -58,7 +66,21 @@ def resolve_relative_dates(text: str, base: Optional[datetime] = None) -> str:
     s_yesterday = _fmt(datetime.combine(yesterday, datetime.min.time()))
     s_tomorrow = _fmt(datetime.combine(tomorrow, datetime.min.time()))
 
+    week_start = today - timedelta(days=today.weekday())
+    week_end = week_start + timedelta(days=6)
+    last_week_start = week_start - timedelta(days=7)
+    last_week_end = week_start - timedelta(days=1)
+    month_start = today.replace(day=1)
+    previous_month_end = month_start - timedelta(days=1)
+    previous_month_start = previous_month_end.replace(day=1)
+
     out = text
+    out = out.replace("上周", f"{last_week_start:%Y-%m-%d}到{last_week_end:%Y-%m-%d}")
+    out = out.replace("本周", f"{week_start:%Y-%m-%d}到{week_end:%Y-%m-%d}")
+    out = out.replace("这周", f"{week_start:%Y-%m-%d}到{week_end:%Y-%m-%d}")
+    out = out.replace("上月", f"{previous_month_start:%Y-%m-%d}到{previous_month_end:%Y-%m-%d}")
+    out = out.replace("本月", f"{month_start:%Y-%m-%d}到{today:%Y-%m-%d}")
+    out = out.replace("这个月", f"{month_start:%Y-%m-%d}到{today:%Y-%m-%d}")
     out = re.sub(r"今天(到|至)明天", f"{s_today}到{s_tomorrow}", out)
     out = out.replace("昨天", s_yesterday).replace("昨日", s_yesterday)
     out = out.replace("今天", s_today).replace("今日", s_today)
@@ -130,7 +152,7 @@ def looks_like_empty_result(text: str) -> bool:
     ]
     return any(marker in normalized for marker in empty_markers)
 
-def build_report_user_input(user_goal: str, all_queries: List[str]) -> str:
+def build_report_user_input(user_goal: str, all_queries: list[str]) -> str:
     """将报告目标和查询任务列表组装成写作输入。"""
     ordered_queries = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(all_queries))
     return (
@@ -140,12 +162,12 @@ def build_report_user_input(user_goal: str, all_queries: List[str]) -> str:
     )
 
 
-def format_query_results(results: List[Dict[str, str]]) -> str:
+def format_query_results(results: list[dict[str, str]]) -> str:
     """将 query 模式的结果列表格式化为可直接返回的文本。"""
     if not results:
         return "NL2SQL 未产生任何结果。"
 
-    blocks: List[str] = []
+    blocks: list[str] = []
     for i, item in enumerate(results, start=1):
         q = (item.get("query") or "").strip() or "（空）"
         r = (item.get("result") or "").strip() or "（无结果）"
@@ -153,7 +175,7 @@ def format_query_results(results: List[Dict[str, str]]) -> str:
     return "\n\n".join(blocks)
 
 
-def append_unique(items: List[str], message: str) -> None:
+def append_unique(items: list[str], message: str) -> None:
     """只在消息不存在时追加，避免重复错误或警告。"""
     if message and message not in items:
         items.append(message)
@@ -161,7 +183,7 @@ def append_unique(items: List[str], message: str) -> None:
 
 def build_traceability_appendix(state: GraphState) -> str:
     """生成可追溯附录。"""
-    lines: List[str] = []
+    lines: list[str] = []
 
     outline = state.get("outline") or []
     if outline:
@@ -175,10 +197,13 @@ def build_traceability_appendix(state: GraphState) -> str:
             idx = item.get("index")
             query = item.get("query") or "（空）"
             status = item.get("status") or "unknown"
-            lines.append(f"- [{idx}] {status} | {query}")
+            evidence_id = item.get("evidence_id") or f"E{idx}"
+            lines.append(f"- [{evidence_id}] {status} | {query}")
             raw_result = (item.get("result") or "").strip()
             if raw_result:
-                lines.append(f"  原始结果：{raw_result}")
+                lines.append(
+                    f"  结果摘要：{summarize_result_text(raw_result, MAX_APPENDIX_RESULT_CHARS)}"
+                )
 
     warnings = state.get("warnings") or []
     if warnings:
@@ -195,7 +220,7 @@ def build_traceability_appendix(state: GraphState) -> str:
 
 def route_after_scheduler(state: GraphState) -> Literal["nl2sql", "write_report"]:
     """scheduler 之后：有 current_query 就去查，否则去写作。"""
-    return "nl2sql" if state.get("current_query") else "write_report"
+    return "nl2sql" if state.get("current_queries") or state.get("current_query") else "write_report"
 
 
 def route_after_result_review(state: GraphState) -> Literal["scheduler", "write_report"]:

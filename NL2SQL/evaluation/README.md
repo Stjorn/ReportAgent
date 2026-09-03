@@ -33,6 +33,6 @@ python -m NL2SQL.evaluation.baseline `
   --output NL2SQL/evaluation/results/teacher_baseline.json
 ```
 
-可先用 `--limit 1` 验证完整链路。
+正式运行默认要求至少 50 条用例。可显式加 `--minimum-cases 1 --limit 1` 做完整链路冒烟，但该结果不能作为准确率报告。
 
 报告包含 execution accuracy、平均/中位耗时、平均工具调用次数、失败原因、生成 SQL 和工具调用摘要。报告目录默认不应提交版本库。

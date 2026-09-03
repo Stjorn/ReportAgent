@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 try:
     from transformers import AutoTokenizer
+
     from NL2SQL.finetune.dataset import AssistantOnlyDataset
 except ImportError:
     AutoTokenizer = None
@@ -14,6 +15,7 @@ except ImportError:
 from NL2SQL.finetune.collect_teacher_traces import build_messages
 from NL2SQL.finetune.common import DEFAULT_MODEL_PATH, load_tools
 from NL2SQL.finetune.split_conversations import split_records
+from NL2SQL.finetune.split_train_eval import split_by_source
 from NL2SQL.finetune.validate_dataset import validate_record
 
 
@@ -47,10 +49,10 @@ class PipelineTests(unittest.TestCase):
         roles = [message["role"] for message in record["conversation"]]
         self.assertEqual(
             roles,
-            ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"],
+            ["system", "system", "user", "assistant", "tool", "assistant", "tool", "assistant"],
         )
-        first_call = record["conversation"][2]["tool_calls"][0]["id"]
-        self.assertEqual(record["conversation"][3]["tool_call_id"], first_call)
+        first_call = record["conversation"][3]["tool_calls"][0]["id"]
+        self.assertEqual(record["conversation"][4]["tool_call_id"], first_call)
         self.assertEqual(sql, "SELECT STCD FROM dbo.ST_PPTN_R")
         self.assertEqual(validate_record(record, 0), [])
 
@@ -63,6 +65,16 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(
             item["conversation"][-1]["role"] == "assistant" for item in output
         ))
+
+    def test_train_eval_split_keeps_source_groups_isolated(self):
+        records = []
+        for source in ("a", "b", "c", "d"):
+            for copy_index in range(2):
+                records.append({"id": f"{source}-{copy_index}", "metadata": {"source_id": source}})
+        train, validation = split_by_source(records, validation_ratio=0.25, seed=42)
+        train_sources = {item["metadata"]["source_id"] for item in train}
+        validation_sources = {item["metadata"]["source_id"] for item in validation}
+        self.assertFalse(train_sources & validation_sources)
 
     @unittest.skipIf(
         AutoTokenizer is None or AssistantOnlyDataset is None,

@@ -1,6 +1,8 @@
 from sqlalchemy import create_engine
+
 from NL2SQL.config.settings import DB_SCHEMA, DB_URI, INCLUDE_TABLES
 from NL2SQL.schema_engine.schema_engine import SchemaEngine
+
 
 def mschema():
     """

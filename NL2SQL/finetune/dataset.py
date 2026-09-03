@@ -64,7 +64,7 @@ class AssistantOnlyDataset:
             # whether it is the final message. Use the actual common prefix rather
             # than assuming len(prefix_ids) is an exact boundary.
             common = 0
-            for prefix_token, full_token in zip(prefix_ids, full_ids):
+            for prefix_token, full_token in zip(prefix_ids, full_ids, strict=False):
                 if prefix_token != full_token:
                     break
                 common += 1
@@ -84,9 +84,10 @@ class AssistantOnlyDataset:
             mask[start:end] = True
 
         if len(full_ids) > self.max_seq_length:
-            overflow = len(full_ids) - self.max_seq_length
-            full_ids = full_ids[overflow:]
-            mask = mask[overflow:]
+            raise ValueError(
+                f"样本 {index} 长度 {len(full_ids)} 超过 max_seq_length={self.max_seq_length}；"
+                "拒绝破坏 system/schema/user 上下文，请压缩 schema 或增大长度"
+            )
 
         input_ids = torch.tensor(full_ids, dtype=torch.long)
         labels = input_ids.clone()

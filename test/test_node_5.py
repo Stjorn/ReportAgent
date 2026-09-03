@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import json
@@ -8,7 +7,6 @@ from pathlib import Path
 from pprint import pprint
 from types import SimpleNamespace
 from unittest.mock import patch
-
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -130,7 +128,7 @@ def main() -> None:
     latest = (new_state.get("evidence_summary") or [{}])[-1]
     print(f"节点5判定为：{latest.get('status')}")
     print(f"本次测试模式：{mode}")
-    print("说明：当前节点5不会自动补查，也不会回插 plan。")
+    print("说明：报告模式下节点5最多为失败查询安排一次有界补查，并受全局查询数限制。")
     if mode == "real":
         print("说明：如果控制台上方出现 fallback 日志，则本次实际走的是启发式回退，不是真实 LLM 成功返回。")
 

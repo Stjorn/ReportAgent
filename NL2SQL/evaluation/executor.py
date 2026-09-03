@@ -3,25 +3,15 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import math
-import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
-
-_LEADING_COMMENTS = re.compile(
-    r"\A(?:\s+|--[^\r\n]*(?:\r?\n|\Z)|/\*.*?\*/)*",
-    flags=re.DOTALL,
-)
-_READ_ONLY_START = re.compile(r"\A(?:SELECT|WITH)\b", flags=re.IGNORECASE)
-_FORBIDDEN_KEYWORDS = re.compile(
-    r"\b(?:INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|TRUNCATE|EXEC(?:UTE)?|"
-    r"GRANT|REVOKE|BACKUP|RESTORE|DBCC|INTO)\b",
-    flags=re.IGNORECASE,
-)
+from NL2SQL.sql_safety import validate_read_only_sql
 
 
 @dataclass
@@ -30,30 +20,19 @@ class QueryExecution:
     rows: list[tuple[Any, ...]]
     elapsed_ms: float
     error: str | None = None
+    truncated: bool = False
 
     @property
     def succeeded(self) -> bool:
         return self.error is None
 
 
-def validate_read_only_sql(sql: str) -> str:
-    """Reject non-query and obvious multi-statement SQL before execution."""
-
-    candidate = _LEADING_COMMENTS.sub("", sql or "").strip()
-    if not candidate:
-        raise ValueError("SQL 为空")
-    if not _READ_ONLY_START.match(candidate):
-        raise ValueError("评测执行器只允许 SELECT 或 WITH 查询")
-
-    without_trailing_semicolon = candidate[:-1].rstrip() if candidate.endswith(";") else candidate
-    if ";" in without_trailing_semicolon:
-        raise ValueError("评测执行器不允许多条 SQL")
-    if _FORBIDDEN_KEYWORDS.search(without_trailing_semicolon):
-        raise ValueError("SQL 包含评测执行器禁止的写入或管理关键字")
-    return candidate
-
-
-def execute_read_only(engine: Engine, sql: str) -> QueryExecution:
+def execute_read_only(
+    bind: Engine | Connection,
+    sql: str,
+    *,
+    max_rows: int = 10000,
+) -> QueryExecution:
     """Execute one validated query and retain raw columns/rows for comparison."""
 
     import time
@@ -61,14 +40,22 @@ def execute_read_only(engine: Engine, sql: str) -> QueryExecution:
     started = time.perf_counter()
     try:
         safe_sql = validate_read_only_sql(sql)
-        with engine.connect() as connection:
+        owns_connection = isinstance(bind, Engine)
+        connection = bind.connect() if owns_connection else bind
+        try:
             result = connection.execute(text(safe_sql))
-            rows = [tuple(row) for row in result.fetchall()]
+            fetched = result.fetchmany(max_rows + 1)
+            truncated = len(fetched) > max_rows
+            rows = [tuple(row) for row in fetched[:max_rows]]
             columns = list(result.keys())
+        finally:
+            if owns_connection:
+                connection.close()
         return QueryExecution(
             columns=columns,
             rows=rows,
             elapsed_ms=(time.perf_counter() - started) * 1000,
+            truncated=truncated,
         )
     except Exception as exc:
         return QueryExecution(
@@ -117,6 +104,7 @@ def results_equal(
     *,
     ordered: bool = False,
     numeric_tolerance: float = 1e-6,
+    compare_column_names: bool = True,
 ) -> tuple[bool, str]:
     """Compare result sets while preserving duplicate rows."""
 
@@ -124,11 +112,18 @@ def results_equal(
         return False, f"candidate_error: {actual.error}"
     if not expected.succeeded:
         return False, f"expected_sql_error: {expected.error}"
+    if actual.truncated or expected.truncated:
+        return False, "result_truncated"
     if len(actual.columns) != len(expected.columns):
         return False, (
             f"column_count_mismatch: candidate={len(actual.columns)}, "
             f"expected={len(expected.columns)}"
         )
+    if compare_column_names:
+        actual_columns = [str(item).strip().casefold() for item in actual.columns]
+        expected_columns = [str(item).strip().casefold() for item in expected.columns]
+        if actual_columns != expected_columns:
+            return False, "column_names_mismatch"
     if len(actual.rows) != len(expected.rows):
         return False, (
             f"row_count_mismatch: candidate={len(actual.rows)}, "

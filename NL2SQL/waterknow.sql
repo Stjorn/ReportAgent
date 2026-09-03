@@ -100,7 +100,6 @@ CREATE TABLE `users`  (
 -- ----------------------------
 -- Records of users
 -- ----------------------------
-INSERT INTO `users` VALUES ('1', 'liming', '123', '查成都市范围的水情');
-INSERT INTO `users` VALUES ('2', 'wang', '123', '查乐山市范围的水情');
+INSERT INTO `users` VALUES ('1', 'seed-user', NULL, '规则与模板初始化占位账号，不用于登录');
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -1,7 +1,7 @@
 import datetime
 import decimal
-import re
 import json
+import re
 
 
 def write_json(path, data):
@@ -10,14 +10,14 @@ def write_json(path, data):
 
 
 def read_json(path):
-    with open(path, 'r', encoding='utf-8') as f:
+    with open(path, encoding='utf-8') as f:
         data = json.load(f)
     return data
 
 
 def read_text(filename)->str:
     data = []
-    with open(filename, 'r', encoding='utf-8') as file:
+    with open(filename, encoding='utf-8') as file:
         for line in file.readlines():
             line = line.strip()
             data.append(line)
@@ -31,7 +31,7 @@ def save_raw_text(filename, content):
 
 def read_map_file(path):
     data = {}
-    with open(path, 'r', encoding='utf-8') as f:
+    with open(path, encoding='utf-8') as f:
         for line in f.readlines():
             line = line.strip().split('\t')
             data[line[0]] = line[1].split('、')

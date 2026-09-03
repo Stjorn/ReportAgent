@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import time
 from collections import Counter
@@ -55,21 +56,37 @@ def evaluate_case(case: EvalCase, engine: Any, invoke_detailed: Any) -> dict[str
     tool_calls, generated_sql = _extract_tool_data(
         agent_result.get("intermediate_steps", [])
     )
-    expected_execution = execute_read_only(engine, case.expected_sql)
-
     if agent_error:
+        expected_execution = execute_read_only(engine, case.expected_sql)
         correct, reason = False, f"agent_error: {agent_error}"
         candidate_execution = None
     elif not generated_sql:
+        expected_execution = execute_read_only(engine, case.expected_sql)
         correct, reason = False, "missing_execute_sql_call"
         candidate_execution = None
     else:
-        candidate_execution = execute_read_only(engine, generated_sql)
+        isolation = os.getenv("NL2SQL_EVAL_ISOLATION_LEVEL", "REPEATABLE READ")
+        connection = engine.connect()
+        try:
+            try:
+                connection = connection.execution_options(isolation_level=isolation)
+            except Exception:
+                # Some local test dialects expose a smaller isolation-level set.
+                pass
+            transaction = connection.begin()
+            try:
+                candidate_execution = execute_read_only(connection, generated_sql)
+                expected_execution = execute_read_only(connection, case.expected_sql)
+            finally:
+                transaction.rollback()
+        finally:
+            connection.close()
         correct, reason = results_equal(
             candidate_execution,
             expected_execution,
             ordered=case.ordered,
             numeric_tolerance=case.numeric_tolerance,
+            compare_column_names=case.compare_column_names,
         )
 
     return {
@@ -98,6 +115,18 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
     call_counts = [item["tool_call_count"] for item in results]
     correct_count = sum(bool(item["correct"]) for item in results)
     reasons = Counter(item["reason"] for item in results if not item["correct"])
+    tags = sorted({tag for item in results for tag in item.get("tags", [])})
+    by_tag = {}
+    for tag in tags:
+        tagged = [item for item in results if tag in item.get("tags", [])]
+        by_tag[tag] = {
+            "total": len(tagged),
+            "correct": sum(bool(item["correct"]) for item in tagged),
+            "execution_accuracy": (
+                sum(bool(item["correct"]) for item in tagged) / len(tagged)
+                if tagged else 0.0
+            ),
+        }
     return {
         "total": len(results),
         "correct": correct_count,
@@ -106,10 +135,17 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
         "median_latency_ms": statistics.median(latencies) if latencies else 0.0,
         "average_tool_calls": statistics.fmean(call_counts) if call_counts else 0.0,
         "failure_reasons": dict(reasons),
+        "by_tag": by_tag,
     }
 
 
-def run_baseline(dataset: Path, output: Path, limit: int | None = None) -> dict[str, Any]:
+def run_baseline(
+    dataset: Path,
+    output: Path,
+    limit: int | None = None,
+    *,
+    minimum_cases: int = 50,
+) -> dict[str, Any]:
     if not DB_URI:
         raise RuntimeError("DB_URI 未配置，无法运行 execution accuracy 评测")
 
@@ -120,6 +156,11 @@ def run_baseline(dataset: Path, output: Path, limit: int | None = None) -> dict[
     cases = load_eval_cases(dataset)
     if limit is not None:
         cases = cases[:limit]
+    if len(cases) < minimum_cases:
+        raise ValueError(
+            f"评测集只有 {len(cases)} 条，低于可信基线要求 {minimum_cases} 条；"
+            "冒烟测试请显式传 --minimum-cases 1"
+        )
     engine = create_engine(DB_URI)
 
     results = []
@@ -145,8 +186,14 @@ def main() -> None:
     parser.add_argument("--dataset", required=True, type=Path, help="JSONL 评测集")
     parser.add_argument("--output", required=True, type=Path, help="评测报告 JSON")
     parser.add_argument("--limit", type=int, default=None, help="只运行前 N 条")
+    parser.add_argument("--minimum-cases", type=int, default=50)
     args = parser.parse_args()
-    report = run_baseline(args.dataset, args.output, args.limit)
+    report = run_baseline(
+        args.dataset,
+        args.output,
+        args.limit,
+        minimum_cases=args.minimum_cases,
+    )
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
 
 

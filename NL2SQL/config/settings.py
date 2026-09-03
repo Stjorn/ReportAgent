@@ -9,10 +9,32 @@ load_dotenv()
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = int(raw)
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean value")
+
 DB_URI = os.getenv("DB_URI", "")
 DB_SCHEMA = os.getenv("DB_SCHEMA", "")
 
-INCLUDE_TABLES = [
+_DEFAULT_INCLUDE_TABLES = [
     "ST_TABLE_D",
     "ST_FIELD_D",
     "ST_PPTN_R",
@@ -23,14 +45,28 @@ INCLUDE_TABLES = [
     "ST_FORECAST_F",
     "ST_HIWRCH_B",
 ]
+INCLUDE_TABLES = [
+    item.strip()
+    for item in os.getenv("NL2SQL_INCLUDE_TABLES", ",".join(_DEFAULT_INCLUDE_TABLES)).split(",")
+    if item.strip()
+]
 
 DASHSCOPE_APIKEY = os.getenv("DASHSCOPE_APIKEY", "")
 BASE_URL = os.getenv("BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 NL2SQL_MODEL = os.getenv("NL2SQL_MODEL", "qwen3-max")
 
-SERVICE_HOST = os.getenv("NL2SQL_HOST", "0.0.0.0")
-SERVICE_PORT = int(os.getenv("NL2SQL_PORT", "8001"))
+SERVICE_HOST = os.getenv("NL2SQL_HOST", "127.0.0.1")
+SERVICE_PORT = _env_int("NL2SQL_PORT", 8001)
 SERVICE_PATH = os.getenv("NL2SQL_PATH", "/nl2sql")
+SERVICE_API_KEY = os.getenv("NL2SQL_SERVICE_API_KEY", "")
+LLM_TIMEOUT_SECONDS = _env_int("LLM_TIMEOUT_SECONDS", 60)
+LLM_MAX_RETRIES = _env_int("LLM_MAX_RETRIES", 2, minimum=0)
+
+DB_CONNECT_TIMEOUT_SECONDS = _env_int("DB_CONNECT_TIMEOUT_SECONDS", 10)
+DB_STATEMENT_TIMEOUT_SECONDS = _env_int("DB_STATEMENT_TIMEOUT_SECONDS", 30)
+DB_MAX_RESULT_ROWS = _env_int("DB_MAX_RESULT_ROWS", 500)
+DB_MAX_SQL_CHARS = _env_int("DB_MAX_SQL_CHARS", 20000)
+DB_ENFORCE_READ_ONLY_ACCOUNT = _env_bool("DB_ENFORCE_READ_ONLY_ACCOUNT", True)
 
 CHROMA_DB_DIR = Path(os.getenv("CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_db")).resolve()
 LTM_CHROMA_DB_DIR = Path(os.getenv("LTM_CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_ltm")).resolve()
@@ -42,8 +78,16 @@ NEO4J_USER = os.getenv("NEO4J_USER", "")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
 
 REDIS_URL = os.getenv("REDIS_URL", "")
-MEMORY_TTL_SECONDS = int(os.getenv("NL2SQL_MEMORY_TTL_SECONDS", "1800"))
-MEMORY_MAX_SESSIONS = int(os.getenv("NL2SQL_MEMORY_MAX_SESSIONS", "256"))
+MEMORY_TTL_SECONDS = _env_int("NL2SQL_MEMORY_TTL_SECONDS", 1800)
+MEMORY_MAX_SESSIONS = _env_int("NL2SQL_MEMORY_MAX_SESSIONS", 256)
+MEMORY_MAX_EXCHANGES = _env_int("NL2SQL_MEMORY_MAX_EXCHANGES", 20)
+MEMORY_MAX_CHARS = _env_int("NL2SQL_MEMORY_MAX_CHARS", 24000)
+MEMORY_LOCK_TIMEOUT_SECONDS = _env_int("NL2SQL_MEMORY_LOCK_TIMEOUT_SECONDS", 360)
+SESSION_ID_MAX_LENGTH = _env_int("NL2SQL_SESSION_ID_MAX_LENGTH", 128)
+
+NEO4J_TIMEOUT_SECONDS = _env_int("NEO4J_TIMEOUT_SECONDS", 15)
+NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "").strip()
+GRAPH_NAMESPACE = os.getenv("NEO4J_GRAPH_NAMESPACE", "report-agent").strip() or "report-agent"
 
 
 def ensure_dirs() -> None:
@@ -55,13 +99,13 @@ def ensure_dirs() -> None:
 def qualify_table_name(table_name: str) -> str:
     if not table_name:
         return table_name
-    return table_name if "." in table_name else f"{DB_SCHEMA}.{table_name}"
+    return table_name if "." in table_name or not DB_SCHEMA else f"{DB_SCHEMA}.{table_name}"
 
 
 def qualify_column_name(column_name: str) -> str:
     parts = (column_name or "").split(".")
     if len(parts) == 2:
-        return f"{DB_SCHEMA}.{parts[0]}.{parts[1]}"
+        return f"{DB_SCHEMA}.{parts[0]}.{parts[1]}" if DB_SCHEMA else column_name
     if len(parts) >= 3:
         return f"{parts[0]}.{parts[1]}.{parts[2]}"
     return column_name

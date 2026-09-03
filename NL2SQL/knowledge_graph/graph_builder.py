@@ -1,12 +1,14 @@
+import hashlib
 import json
-import re
-from sqlalchemy import create_engine
-from py2neo import Graph, Node, Relationship
 import os
+import re
+
+from py2neo import Graph, Node, Relationship
 
 from NL2SQL.config.settings import (
     DB_SCHEMA,
     DB_URI,
+    GRAPH_NAMESPACE,
     INCLUDE_TABLES,
     NEO4J_PASSWORD,
     NEO4J_URI,
@@ -14,6 +16,8 @@ from NL2SQL.config.settings import (
     qualify_column_name,
     qualify_table_name,
 )
+from NL2SQL.database import create_database_engine
+from NL2SQL.schema_cache import get_cache_status
 from NL2SQL.schema_engine.m_schema import MSchema
 from NL2SQL.schema_engine.schema_engine import SchemaEngine
 
@@ -33,7 +37,7 @@ def _load_mschema_from_cache() -> MSchema | None:
     if not os.path.exists(cache_path):
         return None
 
-    with open(cache_path, "r", encoding="utf-8") as f:
+    with open(cache_path, encoding="utf-8") as f:
         payload = json.load(f)
 
     cached_dump = payload.get("mschema_dump")
@@ -108,6 +112,101 @@ def _load_mschema_from_cache() -> MSchema | None:
 
     return mschema_obj
 
+def _load_manual_relations() -> list[dict[str, str]]:
+    manual_fk_path = os.path.join(os.path.dirname(__file__), "table_relations.json")
+    if not os.path.exists(manual_fk_path):
+        return []
+    with open(manual_fk_path, encoding="utf-8") as file:
+        payload = json.load(file)
+    if not isinstance(payload, list):
+        raise ValueError("table_relations.json 顶层必须是数组")
+    for index, relation in enumerate(payload):
+        if not isinstance(relation, dict) or not relation.get("from") or not relation.get("to"):
+            raise ValueError(f"table_relations.json 第 {index + 1} 项缺少 from/to")
+    return payload
+
+
+def _replace_graph_transactionally(graph: Graph, mschema_obj: MSchema) -> int:
+    """Replace one namespace atomically so failed rebuilds leave the old graph intact."""
+
+    manual_fks = _load_manual_relations()
+    cache_status = get_cache_status()
+    metadata_node = Node(
+        "SchemaGraphMetadata",
+        id=f"{GRAPH_NAMESPACE}:metadata",
+        namespace=GRAPH_NAMESPACE,
+        schema_fingerprint=cache_status["schema_fingerprint"],
+        schema_cache_format=cache_status["format_version"],
+        relations_fingerprint=hashlib.sha256(
+            json.dumps(manual_fks, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+    )
+
+    transaction = graph.begin()
+    try:
+        transaction.run(
+            "MATCH (n {namespace: $namespace}) DETACH DELETE n",
+            namespace=GRAPH_NAMESPACE,
+        )
+        transaction.merge(metadata_node, "SchemaGraphMetadata", "id")
+
+        for table, table_info in mschema_obj.tables.items():
+            fq_table = qualify_table_name(table)
+            table_node = Node(
+                "Table",
+                id=f"{GRAPH_NAMESPACE}:{fq_table}",
+                namespace=GRAPH_NAMESPACE,
+                name=fq_table,
+                comment=table_info.get("comment", ""),
+            )
+            transaction.merge(table_node, "Table", "id")
+
+            for field_name, field_info in table_info["fields"].items():
+                fq_col = qualify_column_name(f"{table}.{field_name}")
+                col_node = Node(
+                    "Column",
+                    id=f"{GRAPH_NAMESPACE}:{fq_col}",
+                    namespace=GRAPH_NAMESPACE,
+                    name=fq_col,
+                    type=field_info.get("type", ""),
+                    comment=field_info.get("comment", ""),
+                )
+                transaction.merge(col_node, "Column", "id")
+                transaction.merge(Relationship(table_node, "HAS_COLUMN", col_node))
+                transaction.merge(Relationship(col_node, "HAS_COLUMN", table_node))
+
+        relations = [
+            (f"{table1}.{col1}", f"{table2}.{col2}")
+            for table1, col1, _, table2, col2 in mschema_obj.foreign_keys
+        ]
+        relations.extend((relation["from"], relation["to"]) for relation in manual_fks)
+        for source, target in relations:
+            source_name = qualify_column_name(source)
+            target_name = qualify_column_name(target)
+            source_node = Node(
+                "Column",
+                id=f"{GRAPH_NAMESPACE}:{source_name}",
+                namespace=GRAPH_NAMESPACE,
+                name=source_name,
+            )
+            target_node = Node(
+                "Column",
+                id=f"{GRAPH_NAMESPACE}:{target_name}",
+                namespace=GRAPH_NAMESPACE,
+                name=target_name,
+            )
+            transaction.merge(source_node, "Column", "id")
+            transaction.merge(target_node, "Column", "id")
+            transaction.merge(Relationship(source_node, "FOREIGN_KEY_TO", target_node))
+            transaction.merge(Relationship(target_node, "FOREIGN_KEY_TO", source_node))
+        graph.commit(transaction)
+    except Exception:
+        if not transaction.closed:
+            graph.rollback(transaction)
+        raise
+    return len(manual_fks)
+
+
 def build_schema_graph():
     """
     从数据库读取表结构，构建 Neo4j 知识图谱
@@ -122,74 +221,20 @@ def build_schema_graph():
     mschema_obj = _load_mschema_from_cache()
     if mschema_obj is None:
         print("未命中 schema 缓存，回退为现场连库读取结构...")
-        db_engine = create_engine(DB_URI)
-        schema_engine = SchemaEngine(
-            engine=db_engine,
-            schema=DB_SCHEMA,
-            include_tables=INCLUDE_TABLES,
-        )
-        mschema_obj = schema_engine.mschema
-
-    # 清空旧图谱
-    print("清空 Neo4j 旧图谱数据...")
-    graph.delete_all()
-
-    # 创建表节点和字段节点（统一加 schema 前缀 + 双向 HAS_COLUMN）
-    print("开始写入表和字段节点...")
-    for table, table_info in mschema_obj.tables.items():
-        fq_table = qualify_table_name(table)
-        table_node = Node("Table", name=fq_table, comment=table_info.get('comment', ''))
-        graph.merge(table_node, "Table", "name")
-
-        for field_name, field_info in table_info["fields"].items():
-            fq_col = qualify_column_name(f"{table}.{field_name}")
-            col_node = Node(
-                "Column",
-                name=fq_col,
-                type=field_info.get("type", ""),
-                comment=field_info.get("comment", "")
+        db_engine = create_database_engine(DB_URI)
+        try:
+            schema_engine = SchemaEngine(
+                engine=db_engine,
+                schema=DB_SCHEMA,
+                include_tables=INCLUDE_TABLES,
             )
-            graph.merge(col_node, "Column", "name")
-            # 双向 HAS_COLUMN
-            graph.merge(Relationship(table_node, "HAS_COLUMN", col_node))
-            graph.merge(Relationship(col_node, "HAS_COLUMN", table_node))
+            mschema_obj = schema_engine.mschema
+        finally:
+            db_engine.dispose()
 
-    # 创建数据库原生外键关系（两端统一补全）
-    print("写入数据库本身的外键关系...")
-    for fk in mschema_obj.foreign_keys:
-        table1, col1, _, table2, col2 = fk
-        fq_col1 = qualify_column_name(f"{table1}.{col1}")
-        fq_col2 = qualify_column_name(f"{table2}.{col2}")
-        col_node1 = Node("Column", name=fq_col1)
-        col_node2 = Node("Column", name=fq_col2)
-        graph.merge(col_node1, "Column", "name")
-        graph.merge(col_node2, "Column", "name")
-        graph.merge(Relationship(col_node1, "FOREIGN_KEY_TO", col_node2))
-        graph.merge(Relationship(col_node2, "FOREIGN_KEY_TO", col_node1))
-
-    # 加载人工外键配置（两端也做补全，避免 JSON 写成短名时出错）
-    # manual_fk_path = "table_relations.json"
-    manual_fk_path = os.path.join(os.path.dirname(__file__), "table_relations.json")
-
-    if os.path.exists(manual_fk_path):
-        print(f"检测到人工外键配置文件: {manual_fk_path}，开始加载...")
-        with open(manual_fk_path, "r", encoding="utf-8") as f:
-            manual_fks = json.load(f)
-
-        for rel in manual_fks:
-            from_col = qualify_column_name(rel["from"])
-            to_col = qualify_column_name(rel["to"])
-
-            col_node1 = Node("Column", name=from_col)
-            col_node2 = Node("Column", name=to_col)
-            graph.merge(col_node1, "Column", "name")
-            graph.merge(col_node2, "Column", "name")
-            graph.merge(Relationship(col_node1, "FOREIGN_KEY_TO", col_node2))
-            graph.merge(Relationship(col_node2, "FOREIGN_KEY_TO", col_node1))
-
-        print(f"已加载 {len(manual_fks)} 条人工外键关系。")
-    else:
-        print("未检测到 table_relations.json，跳过人工外键加载。")
+    print(f"事务化替换 Neo4j 命名空间: {GRAPH_NAMESPACE}")
+    manual_count = _replace_graph_transactionally(graph, mschema_obj)
+    print(f"已加载 {manual_count} 条人工外键关系。")
 
     print("知识图谱构建完成！")
 

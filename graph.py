@@ -1,14 +1,22 @@
-# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Callable
+import logging
+import secrets
+import uuid
+from functools import lru_cache
+from typing import Any
 
-import websockets
 from langgraph.graph import END, START, StateGraph
 
-from helper import route_after_result_review, route_after_scheduler
+from app_settings import (
+    MAX_REPORT_QUERIES,
+    WEBSOCKET_API_KEY,
+    WEBSOCKET_HOST,
+    WEBSOCKET_PORT,
+)
+from helper import route_after_result_review, route_after_scheduler, summarize_result_text
 from node import (
     intent_analysis_node,
     nl2sql_node,
@@ -18,62 +26,41 @@ from node import (
     write_report_node,
 )
 from state import GraphState
+from websocket_protocol import create_initial_state, decode_request, extract_api_key
+
+LOGGER = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=1)
 def build_graph():
-    """
-    构建主流程图。
-
-    当前流程：
-    START
-      -> intent_analysis
-      -> template_query_and_split
-      -> scheduler
-      -> nl2sql
-      -> result_review
-      -> scheduler / write_report
-      -> END
-    """
-    g = StateGraph(GraphState)
-
-    g.add_node("intent_analysis", intent_analysis_node)
-    g.add_node("template_query_and_split", template_query_and_split_node)
-    g.add_node("scheduler", scheduler_node)
-    g.add_node("nl2sql", nl2sql_node)
-    g.add_node("result_review", result_review_node)
-    g.add_node("write_report", write_report_node)
-
-    g.add_edge(START, "intent_analysis")
-    g.add_edge("intent_analysis", "template_query_and_split")
-    g.add_edge("template_query_and_split", "scheduler")
-    g.add_conditional_edges(
+    graph = StateGraph(GraphState)
+    graph.add_node("intent_analysis", intent_analysis_node)
+    graph.add_node("template_query_and_split", template_query_and_split_node)
+    graph.add_node("scheduler", scheduler_node)
+    graph.add_node("nl2sql", nl2sql_node)
+    graph.add_node("result_review", result_review_node)
+    graph.add_node("write_report", write_report_node)
+    graph.add_edge(START, "intent_analysis")
+    graph.add_edge("intent_analysis", "template_query_and_split")
+    graph.add_edge("template_query_and_split", "scheduler")
+    graph.add_conditional_edges(
         "scheduler",
         route_after_scheduler,
-        {
-            "nl2sql": "nl2sql",
-            "write_report": "write_report",
-        },
+        {"nl2sql": "nl2sql", "write_report": "write_report"},
     )
-    g.add_edge("nl2sql", "result_review")
-    g.add_conditional_edges(
+    graph.add_edge("nl2sql", "result_review")
+    graph.add_conditional_edges(
         "result_review",
         route_after_result_review,
-        {
-            "scheduler": "scheduler",
-            "write_report": "write_report",
-        },
+        {"scheduler": "scheduler", "write_report": "write_report"},
     )
-    g.add_edge("write_report", END)
-    return g.compile()
+    graph.add_edge("write_report", END)
+    return graph.compile()
 
 
 def _state_digest(state: GraphState) -> dict[str, Any]:
-    """
-    提取一份适合通过 WebSocket 回传的轻量状态摘要。
-
-    不直接返回完整 state，避免前端收到过大的原始结果文本。
-    """
     return {
+        "session_id": state.get("session_id"),
         "iterations": state.get("iterations", 0),
         "meaning": state.get("meaning"),
         "template_name": state.get("template_name"),
@@ -90,141 +77,100 @@ def _state_digest(state: GraphState) -> dict[str, Any]:
     }
 
 
+def _public_evidence(state: GraphState) -> list[dict[str, Any]]:
+    return [
+        {
+            "evidence_id": item.get("evidence_id"),
+            "index": item.get("index"),
+            "query": item.get("query"),
+            "status": item.get("status"),
+            "supports_conclusion": item.get("supports_conclusion"),
+            "result_summary": summarize_result_text(item.get("result") or "", 600),
+        }
+        for item in state.get("evidence_summary") or []
+    ]
+
+
 async def _send_event(websocket, event_type: str, **payload: Any) -> None:
-    """统一封装 WebSocket 事件发送格式。"""
     await websocket.send(json.dumps({"type": event_type, **payload}, ensure_ascii=False))
 
 
-async def _run_node(
-    websocket,
-    node_name: str,
-    fn: Callable[[GraphState], GraphState],
-    state: GraphState,
-) -> GraphState:
-    """
-    执行一个节点，并在开始/结束时分别发送阶段事件。
+async def execute_with_progress(websocket, initial: GraphState) -> GraphState:
+    """Run the compiled LangGraph; streamed node updates are the only execution path."""
 
-    这样前端可以实时看到当前跑到哪个阶段，而不是等最终结果一次性返回。
-    """
-    await _send_event(
-        websocket,
-        "stage",
-        stage=node_name,
-        status="started",
-        state=_state_digest(state),
-    )
-    new_state = await asyncio.to_thread(fn, state)
-    await _send_event(
-        websocket,
-        "stage",
-        stage=node_name,
-        status="completed",
-        state=_state_digest(new_state),
-    )
-    return new_state
-
-
-async def _execute_with_progress(websocket, init: GraphState) -> GraphState:
-    """
-    按当前图结构手动驱动执行，并在每个节点后推送阶段事件。
-
-    这里没有改节点逻辑本身，只是把“可观测性”放到了执行层。
-    """
-    state = await _run_node(websocket, "intent_analysis", intent_analysis_node, init)
-    state = await _run_node(
-        websocket,
-        "template_query_and_split",
-        template_query_and_split_node,
-        state,
-    )
-    state = await _run_node(websocket, "scheduler", scheduler_node, state)
-
-    while True:
-        route = route_after_scheduler(state)
-        if route == "write_report":
-            state = await _run_node(websocket, "write_report", write_report_node, state)
-            return state
-
-        state = await _run_node(websocket, "nl2sql", nl2sql_node, state)
-        state = await _run_node(websocket, "result_review", result_review_node, state)
-
-        review_route = route_after_result_review(state)
-        if review_route == "write_report":
-            state = await _run_node(websocket, "write_report", write_report_node, state)
-            return state
-
-        state = await _run_node(websocket, "scheduler", scheduler_node, state)
+    state: GraphState = dict(initial)  # type: ignore[assignment]
+    graph = build_graph()
+    async for update in graph.astream(
+        initial,
+        config={"recursion_limit": MAX_REPORT_QUERIES * 4 + 12},
+        stream_mode="updates",
+    ):
+        for node_name, node_update in update.items():
+            if isinstance(node_update, dict):
+                state.update(node_update)
+            await _send_event(
+                websocket,
+                "stage",
+                stage=node_name,
+                status="completed",
+                state=_state_digest(state),
+            )
+    return state
 
 
 async def handle_websocket(websocket):
-    """
-    处理单个 WebSocket 连接。
+    import websockets
 
-    每收到一条用户消息，就初始化一份 GraphState 并执行完整流程，期间持续回传阶段状态。
-    """
-    print("前端已连接")
+    connection_session = f"ws-{uuid.uuid4().hex}"
+    LOGGER.info("WebSocket connected session=%s", connection_session)
     try:
         async for message in websocket:
-            user_text = message.strip()
-            if not user_text:
-                await _send_event(websocket, "error", message="请输入有效的问题")
-                continue
-
-            print(f"收到用户输入: {user_text}")
-            init: GraphState = {
-                "goal": user_text,
-                "plan": [],
-                "current_query": None,
-                "results": [],
-                "iterations": 0,
-                "done": False,
-                "final_report": "",
-                "all_queries_snapshot": [],
-                "meaning": None,
-                "template_name": None,
-                "template_text": None,
-                "report_type": None,
-                "time": None,
-                "region": None,
-                "query_tasks": [],
-                "errors": [],
-                "warnings": [],
-                "evidence_summary": [],
-                "outline": [],
-                "review_retry_counts": {},
-            }
-            await _send_event(websocket, "start", message=user_text)
-            final_state = await _execute_with_progress(websocket, init)
-            await _send_event(
-                websocket,
-                "final",
-                final_report=final_state.get("final_report", ""),
-                state=_state_digest(final_state),
-                warnings=final_state.get("warnings", []),
-                errors=final_state.get("errors", []),
-                evidence_summary=final_state.get("evidence_summary", []),
-                outline=final_state.get("outline", []),
-            )
+            try:
+                user_text, session_id = decode_request(message, connection_session)
+                if WEBSOCKET_API_KEY and not secrets.compare_digest(
+                    extract_api_key(message) or "",
+                    WEBSOCKET_API_KEY,
+                ):
+                    await _send_event(websocket, "error", message="invalid API key")
+                    continue
+                initial = create_initial_state(user_text, session_id)
+                await _send_event(websocket, "start", session_id=session_id)
+                final_state = await execute_with_progress(websocket, initial)
+                await _send_event(
+                    websocket,
+                    "final",
+                    session_id=session_id,
+                    final_report=final_state.get("final_report", ""),
+                    state=_state_digest(final_state),
+                    warnings=final_state.get("warnings", []),
+                    errors=final_state.get("errors", []),
+                    evidence_summary=_public_evidence(final_state),
+                    outline=final_state.get("outline", []),
+                )
+            except ValueError as exc:
+                await _send_event(websocket, "error", message=str(exc))
+            except Exception as exc:
+                LOGGER.exception("WebSocket request failed session=%s", connection_session)
+                await _send_event(
+                    websocket,
+                    "error",
+                    message=f"处理请求时出错: {exc.__class__.__name__}",
+                )
     except websockets.exceptions.ConnectionClosed:
-        print("前端连接已断开")
-    except Exception as e:
-        print(f"WebSocket 处理错误: {e}")
-        await _send_event(websocket, "error", message=f"处理请求时出错: {str(e)}")
+        LOGGER.info("WebSocket disconnected session=%s", connection_session)
 
 
-async def start_websocket_server():
-    """启动本地 WebSocket 服务。"""
-    port = 8080
-    server = await websockets.serve(handle_websocket, "localhost", port)
-    print(f"WebSocket 服务器启动在: ws://localhost:{port}")
+async def start_websocket_server() -> None:
+    import websockets
+
+    server = await websockets.serve(handle_websocket, WEBSOCKET_HOST, WEBSOCKET_PORT)
+    LOGGER.info("WebSocket server started at ws://%s:%d", WEBSOCKET_HOST, WEBSOCKET_PORT)
     await server.wait_closed()
 
 
 if __name__ == "__main__":
-    print("启动 WebSocket 服务器模式...")
+    logging.basicConfig(level="INFO")
     try:
         asyncio.run(start_websocket_server())
     except KeyboardInterrupt:
-        print("\nWebSocket 服务器已停止")
-    except Exception as e:
-        print(f"服务器启动失败: {e}")
+        pass

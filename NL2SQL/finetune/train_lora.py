@@ -9,6 +9,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
+    EarlyStoppingCallback,
     Trainer,
     TrainingArguments,
     set_seed,
@@ -21,6 +22,7 @@ from NL2SQL.finetune.dataset import AssistantOnlyDataset, CausalDataCollator
 def main() -> None:
     parser = argparse.ArgumentParser(description="Qwen3-0.6B NL2SQL LoRA 训练")
     parser.add_argument("--train-file", required=True)
+    parser.add_argument("--eval-file", required=True)
     parser.add_argument("--model", default=str(DEFAULT_MODEL_PATH))
     parser.add_argument("--tools", default=str(DEFAULT_TOOLS_PATH))
     parser.add_argument("--output", required=True)
@@ -34,6 +36,8 @@ def main() -> None:
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--save-steps", type=int, default=200)
+    parser.add_argument("--eval-steps", type=int, default=200)
+    parser.add_argument("--early-stopping-patience", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--no-bf16", action="store_true")
@@ -42,6 +46,8 @@ def main() -> None:
 
     if args.fp16 and not args.no_bf16:
         raise ValueError("--fp16 与默认 bf16 不能同时启用；使用 --no-bf16 --fp16")
+    if args.save_steps % args.eval_steps != 0:
+        raise ValueError("启用 best checkpoint 时 --save-steps 必须是 --eval-steps 的整数倍")
     set_seed(args.seed)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -88,6 +94,13 @@ def main() -> None:
         default_tools=load_tools(args.tools),
         only_last_assistant=True,
     )
+    eval_dataset = AssistantOnlyDataset(
+        args.eval_file,
+        tokenizer,
+        args.max_seq_length,
+        default_tools=load_tools(args.tools),
+        only_last_assistant=True,
+    )
     training_args = TrainingArguments(
         output_dir=str(output),
         per_device_train_batch_size=args.batch_size,
@@ -102,6 +115,11 @@ def main() -> None:
         save_strategy="steps",
         save_steps=args.save_steps,
         save_total_limit=3,
+        eval_strategy="steps",
+        eval_steps=args.eval_steps,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
         bf16=not args.no_bf16 and not args.fp16,
         fp16=args.fp16,
         gradient_checkpointing=not args.no_gradient_checkpointing,
@@ -114,7 +132,9 @@ def main() -> None:
         model=model,
         args=training_args,
         train_dataset=dataset,
+        eval_dataset=eval_dataset,
         data_collator=CausalDataCollator(tokenizer),
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=args.early_stopping_patience)],
     )
     trainer.train()
     trainer.save_model(str(output))

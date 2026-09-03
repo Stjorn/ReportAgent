@@ -1,15 +1,14 @@
 # 文本分块
-from pathlib import Path
-import re
-from typing import List, Dict
-import pymysql
 import os
+import re
+
+import pymysql
 from dotenv import load_dotenv
 
 # 加载环境变量
 load_dotenv()
 
-def parse_schema_md_by_table(md_text: str) -> List[Dict]:
+def parse_schema_md_by_table(md_text: str) -> list[dict]:
     """
     将 markdown 内容按表切块，每个表一个 chunk，内容为整个表的字段说明
     """
@@ -42,21 +41,28 @@ def parse_schema_md_by_table(md_text: str) -> List[Dict]:
     return entries
 
 
-def parse_knowledge_from_db() -> List[Dict]:
+def parse_knowledge_from_db() -> list[dict]:
     """
     从 knowledge 表按条分块，每条 knowledgecontent 为一个 chunk
     """
     entries = []
 
+    user = os.getenv("KNOWLEDGE_DB_USER", "").strip()
+    password = os.getenv("KNOWLEDGE_DB_PASSWORD", "")
+    if not user or not password:
+        raise RuntimeError("缺少 KNOWLEDGE_DB_USER 或 KNOWLEDGE_DB_PASSWORD")
+
     try:
         # 连接数据库
         connection = pymysql.connect(
-            host=os.getenv('DB_HOST', 'localhost'),
-            port=int(os.getenv('DB_PORT', 3306)),
-            user=os.getenv('DB_USER', 'root'),
-            password=os.getenv('DB_PASSWORD', 'stw456852'),
-            database=os.getenv('DB_NAME', 'waterknow'),
-            charset='utf8mb4'
+            host=os.getenv("KNOWLEDGE_DB_HOST", "127.0.0.1"),
+            port=int(os.getenv("KNOWLEDGE_DB_PORT", "3306")),
+            user=user,
+            password=password,
+            database=os.getenv("KNOWLEDGE_DB_NAME", "waterknow"),
+            charset="utf8mb4",
+            connect_timeout=int(os.getenv("KNOWLEDGE_DB_CONNECT_TIMEOUT_SECONDS", "10")),
+            read_timeout=int(os.getenv("KNOWLEDGE_DB_READ_TIMEOUT_SECONDS", "30")),
         )
 
         with connection.cursor() as cursor:
@@ -80,7 +86,7 @@ def parse_knowledge_from_db() -> List[Dict]:
                 })
 
     except Exception as e:
-        print(f"从 knowledge 表加载数据时出错: {e}")
+        raise RuntimeError(f"从 knowledge 表加载数据失败: {e}") from e
     finally:
         if 'connection' in locals() and connection.open:
             connection.close()
@@ -88,7 +94,7 @@ def parse_knowledge_from_db() -> List[Dict]:
     return entries
 
 
-def get_all_chunks() -> List[Dict]:
+def get_all_chunks() -> list[dict]:
     """
     获取所有分块，包括 schema 分块和 knowledge 分块
     """

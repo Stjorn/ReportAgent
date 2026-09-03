@@ -1,21 +1,29 @@
-#后端隐式时区注入
+"""Build ephemeral time context for model requests."""
+
+from __future__ import annotations
+
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def _resolve_timezone(name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(
+            f"Unknown timezone {name!r}; install the platform timezone database or use a valid IANA name"
+        ) from exc
 
 def build_hidden_system_context(
     timezone: str = "Asia/Shanghai",
     extra_notes: str | None = None,
 ) -> str:
-    """
-    构造隐藏的系统上下文。包含当前时间与时区，可按需扩展更多运行时信息。
-    这段文本将作为“最前置的 system 消息”注入，但不写入你的会话记忆。
-    """
-    now = datetime.now(ZoneInfo(timezone))
-    # 你可以按需扩展更多字段：ISO、epoch、周数、工作日等
+    """Return per-request context that is intentionally excluded from memory."""
+    now = datetime.now(_resolve_timezone(timezone))
     iso_date = now.strftime("%Y-%m-%d")
     iso_time = now.strftime("%H:%M:%S %Z")
     base = [
-        f"RUNTIME_CONTEXT:",
+        "RUNTIME_CONTEXT:",
         f"- now_local: {iso_date} {iso_time}",
         f"- timezone: {timezone}",
         f"- today: {iso_date}",

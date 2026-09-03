@@ -1,20 +1,21 @@
+from typing import Any
+
 from NL2SQL.schema_engine.utils import examples_to_str, read_json, write_json
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 
 class MSchema:
-    def __init__(self, db_id: str = 'Anonymous', schema: Optional[str] = None):
+    def __init__(self, db_id: str = 'Anonymous', schema: str | None = None):
         self.db_id = db_id
         self.schema = schema
         self.tables = {}
         self.foreign_keys = []
 
-    def add_table(self, name, fields={}, comment=None):
-        self.tables[name] = {"fields": fields.copy(), 'examples': [], 'comment': comment}
+    def add_table(self, name, fields=None, comment=None):
+        self.tables[name] = {"fields": dict(fields or {}), 'examples': [], 'comment': comment}
 
     def add_field(self, table_name: str, field_name: str, field_type: str = "",
             primary_key: bool = False, nullable: bool = True, default: Any = None,
-            autoincrement: bool = False, comment: str = "", examples: list = [], **kwargs):
+            autoincrement: bool = False, comment: str = "", examples: list | None = None, **kwargs):
         self.tables[table_name]["fields"][field_name] = {
             "type": field_type,
             "primary_key": primary_key,
@@ -22,7 +23,7 @@ class MSchema:
             "default": default if default is None else f'{default}',
             "autoincrement": autoincrement,
             "comment": comment,
-            "examples": examples.copy(),
+            "examples": list(examples or []),
             **kwargs}
 
     def add_foreign_key(self, table_name, field_name, ref_schema, ref_table_name, ref_field_name):
@@ -49,13 +50,13 @@ class MSchema:
         else:
             return False
 
-    def get_field_info(self, table_name: str, field_name: str) -> Dict:
+    def get_field_info(self, table_name: str, field_name: str) -> dict:
         try:
             return self.tables[table_name]['fields'][field_name]
-        except:
+        except (KeyError, TypeError):
             return {}
 
-    def single_table_mschema(self, table_name: str, selected_columns: List = None,
+    def single_table_mschema(self, table_name: str, selected_columns: list = None,
                              example_num=3, show_type_detail=False) -> str:
         table_info = self.tables.get(table_name, {})
         output = []
@@ -87,7 +88,7 @@ class MSchema:
             ## 打上主键标识
             is_primary_key = field_info.get('primary_key', False)
             if is_primary_key:
-                field_line += f", Primary Key"
+                field_line += ", Primary Key"
 
             # 如果有示例，添加上
             if len(field_info.get('examples', [])) > 0 and example_num > 0:
@@ -122,7 +123,7 @@ class MSchema:
 
         return '\n'.join(output)
 
-    def to_mschema(self, selected_tables: List = None, selected_columns: List = None,
+    def to_mschema(self, selected_tables: list = None, selected_columns: list = None,
                    example_num=3, show_type_detail=False) -> str:
         """
         convert to a MSchema string.
@@ -132,7 +133,7 @@ class MSchema:
         output = []
 
         output.append(f"【DB_ID】 {self.db_id}")
-        output.append(f"【Schema】")
+        output.append("【Schema】")
 
         if selected_tables is not None:
             selected_tables = [s.lower() for s in selected_tables]
@@ -143,7 +144,6 @@ class MSchema:
         # 依次处理每一个表
         for table_name, table_info in self.tables.items():
             if selected_tables is None or table_name.lower() in selected_tables:
-                cur_table_type = table_info.get('type', 'table')
                 column_names = list(table_info['fields'].keys())
                 if selected_columns is not None:
                     cur_selected_columns = [c.lower() for c in column_names if f"{table_name}.{c}".lower() in selected_columns]

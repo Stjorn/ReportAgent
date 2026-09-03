@@ -15,11 +15,12 @@ class EvalCase:
     expected_sql: str
     tags: tuple[str, ...] = ()
     ordered: bool = False
+    compare_column_names: bool = True
     numeric_tolerance: float = 1e-6
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any], line_number: int) -> "EvalCase":
+    def from_dict(cls, raw: dict[str, Any], line_number: int) -> EvalCase:
         missing = [
             name for name in ("id", "question", "expected_sql")
             if not isinstance(raw.get(name), str) or not raw[name].strip()
@@ -40,7 +41,7 @@ class EvalCase:
             )
 
         known = {
-            "id", "question", "expected_sql", "tags", "ordered",
+            "id", "question", "expected_sql", "tags", "ordered", "compare_column_names",
             "numeric_tolerance", "metadata",
         }
         metadata = dict(raw.get("metadata") or {})
@@ -52,6 +53,7 @@ class EvalCase:
             expected_sql=raw["expected_sql"].strip(),
             tags=tuple(tags),
             ordered=bool(raw.get("ordered", False)),
+            compare_column_names=bool(raw.get("compare_column_names", True)),
             numeric_tolerance=float(tolerance),
             metadata=metadata,
         )

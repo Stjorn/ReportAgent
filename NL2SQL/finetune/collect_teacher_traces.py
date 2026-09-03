@@ -12,6 +12,9 @@ from sqlalchemy import create_engine
 from NL2SQL.config.settings import DB_URI
 from NL2SQL.evaluation.executor import execute_read_only, results_equal
 from NL2SQL.finetune.common import load_tools, read_json_or_jsonl, write_jsonl
+from NL2SQL.prompts import build_stable_system_prompt
+from NL2SQL.runtime_context import build_hidden_system_context
+from NL2SQL.schema_cache import get_schema
 
 
 def _tool_arguments(tool_input: Any) -> dict[str, Any]:
@@ -38,6 +41,10 @@ def build_messages(
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_content},
+        {
+            "role": "system",
+            "content": build_hidden_system_context(timezone="Asia/Shanghai"),
+        },
         {"role": "user", "content": question},
     ]
     final_sql: str | None = None
@@ -74,20 +81,7 @@ def build_messages(
 
 
 def _system_content() -> str:
-    # Delayed import avoids loading the embedding model during --help/data validation.
-    from NL2SQL.agent import SCHEMA_TEXT, _ensure_initialized, system_prompt
-    from NL2SQL.runtime_context import build_hidden_system_context
-    import NL2SQL.agent as agent_module
-
-    _ensure_initialized()
-    schema = agent_module.SCHEMA_TEXT or SCHEMA_TEXT
-    return (
-        build_hidden_system_context(timezone="Asia/Shanghai")
-        + "\n\n"
-        + system_prompt.strip()
-        + "\n\n### 数据库表结构 ###\n"
-        + schema
-    )
+    return build_stable_system_prompt(get_schema())
 
 
 def validate_trace(
@@ -101,8 +95,15 @@ def validate_trace(
 ) -> tuple[bool, str, dict[str, Any]]:
     if not final_sql:
         return False, "missing_execute_sql", {}
-    if require_rules_call and "retrieve_rules_docs" not in tool_names:
+    execute_positions = [i for i, name in enumerate(tool_names) if name == "execute_sql"]
+    field_positions = [i for i, name in enumerate(tool_names) if name == "retrieve_field_docs"]
+    rule_positions = [i for i, name in enumerate(tool_names) if name == "retrieve_rules_docs"]
+    if not field_positions or field_positions[0] > execute_positions[0]:
+        return False, "field_docs_not_called_before_sql", {}
+    if require_rules_call and not rule_positions:
         return False, "missing_retrieve_rules_docs", {}
+    if require_rules_call and rule_positions[-1] < execute_positions[-1]:
+        return False, "rules_called_before_final_sql", {}
 
     candidate = execute_read_only(engine, final_sql)
     details: dict[str, Any] = {

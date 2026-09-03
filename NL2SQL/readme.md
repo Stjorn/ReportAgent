@@ -1,78 +1,62 @@
-# 环境配置
+# NL2SQL 子系统
 
-**win环境：**
+该目录提供 ReportAgent 的只读自然语言查询服务。运行时由 LangChain Agent 调度字段文档检索、Neo4j 关联路径、SQL 执行和业务规则检索；SQL 在进入数据库前同时经过词法与 AST 校验，并受表白名单、行数、文本长度和超时限制。
 
-1. 创建一个新环境，安装python=3.10
+## 环境
 
-```
-conda create -n env_name python=3.10
-```
+项目使用 Conda 环境 `sqldata`（Python 3.10）：
 
-2. 安装pytorch
-
-```
-pip install torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu118
-```
-
-3. 找到requirements.txt，安装其余依赖
-
-```
-pip install -r requirements.txt
+```powershell
+conda activate sqldata
+cd E:\Work\ReportAgent
+python -m pip install -e ".[training,dev]"
+Copy-Item .env.example .env
 ```
 
-4. 安装软件Neo4j Desktop 2，创建一个图数据库
+在 `.env` 中填写真实配置。`DB_URI` 必须使用专用只读账号；服务启动时默认检查白名单表上的写入与控制权限，检查失败会拒绝就绪。不要把 `.env`、模型权重、向量库或评测输出提交到仓库。
 
+## 初始化本地产物
 
+```powershell
+# 下载并记录本地模型版本
+python -m NL2SQL.scripts.download_models
 
-# agent配置
+# 生成或检查 Schema 缓存
+python -m NL2SQL.get_schema_cache
+python -m NL2SQL.get_schema_cache --check-only
 
-1. 配置.env
+# 根据 docs/schema_doc.md 构建字段向量库
+python -m NL2SQL.rag.embedder
 
-```
-DB_URI=                                              #业务数据库url
-DASHSCOPE_APIKEY=                                    #llm-key
-#向量库相关
-CHROMA_DB_DIR=NL2SQL/rag/chroma_db           #表字段解释向量库
-LTM_CHROMA_DB_DIR=NL2SQL/rag/chroma_ltm      #智能体长期记忆向量库，非必须
-RULES_CHROMA_DB_DIR=NL2SQL/rag/chroma_rules  #业务规则向量库
-HF_MODEL_DIR=NL2SQL/models/bge-small-zh      #向量化模型本地地址
-#NEO4J相关
-NEO4J_URI=bolt://127.0.0.1:7687                      #neo4j_url,默认bolt://127.0.0.1:7687  
-NEO4J_USER=                                          #图数据库名称
-NEO4J_PASSWORD=                                      #密码
-# mysql规则数据库相关
-DB_HOST=localhost                                    #地址
-DB_PORT=3306                                         #端口
-DB_USER=root                                         #用户
-DB_PASSWORD=                                         #密码
-DB_NAME=waterknow                                    #数据库名
+# 可选：确认目标 MySQL 实例后重建规则库（命令包含删表）
+python -m NL2SQL.run_waterknow --force
+
+# Neo4j 启动后构建带命名空间的 Schema 图
+python -m NL2SQL.knowledge_graph.graph_builder
 ```
 
-2. docs/schema_doc.md中补充表字段解释，格式参数示例
+规则库的数据源读取逻辑见 `rag/loader.py`。向量库重建采用稳定文档 ID，并在新文档写入成功后清理过期记录。从无命名空间的旧图升级后，必须重新执行图构建命令；构建器在单个事务内替换当前 `NEO4J_GRAPH_NAMESPACE`，不会删除整个 Neo4j 数据库，失败时旧图保持可用。
 
-```
-### 表名：dbo.ST_PPTN_R
+## 启动与调用
 
-降水量表用于存储时段降水量和日降水量。
-
-表结构各字段描述如下：
-
-1. STCD (测站编码)：测站编码具有唯一性，由数字和大写字母组成的 8 位字符串。
-2. TM (时间)：降水量值的截止时间。
-3. DRP (时段降水量)：表示指定时段内的降水量，计量单位为 mm。
-4. INTV (时段长)：描述测站所报时段降水量的统计时段长度。数据存储的格式是 HH.NN，其中 HH 为小时数，取值为 00～23；NN 为分钟数，取值为 01～59。当降水历时为整小时数时，可只列小时数。
-5. PDR (降水历时)：描述指定时段的实际降雨时间。数据存储的格式是 HH.NN。日降水量：1d 累计的降水量，计量单位为 mm。
-6. WTH (天气状况）：时间字段截至时刻的天气状况，用代码表示。5=“雪”，6=”雨夹雪“，7=”雨“，8=”阴“，9=”晴“
-7. GGMD (观测方式)：信息观测或采集的方式，“0”或“空值”表示自动监测，“1”表示人工监测。
+```powershell
+python -m uvicorn NL2SQL.agent_mod:app --host 127.0.0.1 --port 8001
 ```
 
-3. 运行run_waterknow.py建立mysql规则数据库
+`GET /health` 只有在 Agent 初始化及数据库探测成功时返回 200，否则返回 503。`POST /nl2sql` 请求格式：
 
-4. 运行rag/embedder.py建立向量库
-5. 打开neo4j Desktop 2 并运行创建好的图数据库，补充table_relations.json中的外键关系并运行graph_builder.py构建知识图谱
-6. 运行get_schema_cache.py缓存数据库结构
+```json
+{"query":"查询昨天各站点最大雨量","session_id":"user-42"}
+```
 
-# agent使用
+配置 `NL2SQL_SERVICE_API_KEY` 后，教师/学生服务请求与教师服务的 `DELETE /sessions/{session_id}` 都必须携带 `X-API-Key`。生产多进程部署应配置 Redis；未配置时，会话仅存在当前进程内并按容量淘汰。
 
-完成上述配置后，每次使用NL2SQL  agent只需在确保图数据库运行的情况下运行agent.py
+## 验证
 
+```powershell
+python -m pytest
+python -m ruff check .
+python -m NL2SQL.finetune.preflight --mode teacher
+```
+
+正式评测集至少需要 50 条经人工确认的 `expected_sql`。仓库中的少量 JSONL 只用于格式和冒烟测试，不能作为准确率结论。

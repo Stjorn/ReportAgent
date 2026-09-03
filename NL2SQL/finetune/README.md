@@ -48,8 +48,13 @@ python -m NL2SQL.finetune.validate_dataset `
 
 python -m NL2SQL.finetune.split_conversations `
   --input NL2SQL/finetune/outputs/teacher_accepted.jsonl `
-  --output NL2SQL/finetune/outputs/train_split.jsonl `
+  --output NL2SQL/finetune/outputs/all_decisions.jsonl `
   --final-weight 3
+
+python -m NL2SQL.finetune.split_train_eval `
+  --input NL2SQL/finetune/outputs/all_decisions.jsonl `
+  --train-output NL2SQL/finetune/outputs/train_split.jsonl `
+  --validation-output NL2SQL/finetune/outputs/eval_split.jsonl
 
 python -m NL2SQL.finetune.inspect_dataset `
   --data NL2SQL/finetune/outputs/train_split.jsonl `
@@ -57,7 +62,7 @@ python -m NL2SQL.finetune.inspect_dataset `
   --count 5
 ```
 
-拆分后每条样本截止到一个 assistant 决策，训练只对最后一个 assistant 段计算 loss。正式训练前必须肉眼检查若干条 mask。
+拆分后每条样本截止到一个 assistant 决策，训练只对最后一个 assistant 段计算 loss。训练/验证集按原始问题 ID 分组，避免同一 trace 的不同决策泄漏到两侧。正式训练前必须肉眼检查若干条 mask。
 
 ## 4. LoRA 训练与合并
 
@@ -66,6 +71,7 @@ python -m NL2SQL.finetune.inspect_dataset `
 ```powershell
 python -m NL2SQL.finetune.train_lora `
   --train-file NL2SQL/finetune/outputs/train_split.jsonl `
+  --eval-file NL2SQL/finetune/outputs/eval_split.jsonl `
   --model NL2SQL/models/qwen3-0_6b `
   --output NL2SQL/finetune/outputs/lora_adapter
 

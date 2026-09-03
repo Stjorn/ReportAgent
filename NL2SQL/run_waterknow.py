@@ -1,31 +1,65 @@
+"""Bootstrap the optional MySQL rule database from the checked-in SQL script."""
+
+from __future__ import annotations
+
+import argparse
 import os
 from pathlib import Path
 
-import mysql.connector
+import pymysql
+from dotenv import load_dotenv
+from pymysql.constants import CLIENT
+
+load_dotenv()
 
 
-conn = mysql.connector.connect(
-    host=os.getenv("DB_HOST", "localhost"),
-    port=int(os.getenv("DB_PORT", "3306")),
-    user=os.getenv("DB_USER", "root"),
-    password=os.getenv("DB_PASSWORD", ""),
-)
-cursor = conn.cursor()
+def bootstrap_rule_database(*, force: bool = False) -> None:
+    if not force:
+        raise RuntimeError("初始化脚本包含 DROP TABLE；确认目标实例后使用 --force")
 
-sql_path = Path(__file__).with_name("waterknow.sql")
-with sql_path.open("r", encoding="utf-8") as f:
-    sql_script = f.read()
+    user = os.getenv("KNOWLEDGE_DB_USER", "").strip()
+    password = os.getenv("KNOWLEDGE_DB_PASSWORD", "")
+    if not user or not password:
+        raise RuntimeError("缺少 KNOWLEDGE_DB_USER 或 KNOWLEDGE_DB_PASSWORD")
 
-# 按分号分割 SQL 语句逐条执行
-for statement in sql_script.split(';'):
-    stmt = statement.strip()
-    if stmt:
-        try:
-            cursor.execute(stmt)
-        except Exception as e:
-            print(f"执行失败：{stmt[:50]}...\n错误：{e}\n")
+    sql_path = Path(__file__).with_name("waterknow.sql")
+    sql_script = sql_path.read_text(encoding="utf-8")
+    connection = pymysql.connect(
+        host=os.getenv("KNOWLEDGE_DB_HOST", "127.0.0.1"),
+        port=int(os.getenv("KNOWLEDGE_DB_PORT", "3306")),
+        user=user,
+        password=password,
+        charset="utf8mb4",
+        connect_timeout=int(os.getenv("KNOWLEDGE_DB_CONNECT_TIMEOUT_SECONDS", "10")),
+        read_timeout=int(os.getenv("KNOWLEDGE_DB_READ_TIMEOUT_SECONDS", "30")),
+        write_timeout=int(os.getenv("KNOWLEDGE_DB_READ_TIMEOUT_SECONDS", "30")),
+        client_flag=CLIENT.MULTI_STATEMENTS,
+        autocommit=False,
+    )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(sql_script)
+            while cursor.nextset():
+                pass
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
-conn.commit()
-cursor.close()
-conn.close()
-print("waterknow.sql 执行完成！")
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="初始化可选的 MySQL 业务规则数据库")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="确认允许脚本删除并重建 waterknow 中的表",
+    )
+    args = parser.parse_args()
+    bootstrap_rule_database(force=args.force)
+    print("waterknow.sql 执行完成")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,6 @@
-# -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, TypedDict
 
 
 class GraphState(TypedDict):
@@ -29,22 +28,25 @@ class GraphState(TypedDict):
     """
 
     goal: str
-    plan: List[str]
-    current_query: Optional[str]
-    results: List[Dict[str, str]]
+    plan: list[str]
+    current_query: str | None
+    current_queries: list[str]
+    pending_review_start: int
+    results: list[dict[str, Any]]
     iterations: int
     done: bool
     final_report: str
-    all_queries_snapshot: List[str]
-    meaning: Optional[str]
-    template_name: Optional[str]
-    template_text: Optional[str]
-    report_type: Optional[str]
-    time: Optional[str]
-    region: Optional[str]
-    query_tasks: List[Dict[str, Any]]
-    errors: List[str]
-    warnings: List[str]
-    evidence_summary: List[Dict[str, Any]]
-    outline: List[str]
-    review_retry_counts: Dict[str, int]
+    all_queries_snapshot: list[str]
+    meaning: str | None
+    template_name: str | None
+    template_text: str | None
+    report_type: str | None
+    time: str | None
+    region: str | None
+    query_tasks: list[dict[str, Any]]
+    errors: list[str]
+    warnings: list[str]
+    evidence_summary: list[dict[str, Any]]
+    outline: list[str]
+    review_retry_counts: dict[str, int]
+    session_id: str

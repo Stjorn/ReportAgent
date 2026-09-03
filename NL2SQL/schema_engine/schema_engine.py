@@ -1,24 +1,23 @@
-import json, os
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
-from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, select, text
-from sqlalchemy.engine import Engine
 from llama_index.core import SQLDatabase
+from sqlalchemy import MetaData, Table, select
+from sqlalchemy.engine import Engine
+
 from NL2SQL.schema_engine.m_schema import MSchema
-from NL2SQL.schema_engine.utils import read_json, write_json, save_raw_text, examples_to_str
+from NL2SQL.schema_engine.utils import examples_to_str
 
 
 class SchemaEngine(SQLDatabase):
-    def __init__(self, engine: Engine, schema: Optional[str] = None, metadata: Optional[MetaData] = None,
-                 ignore_tables: Optional[List[str]] = None, include_tables: Optional[List[str]] = None,
+    def __init__(self, engine: Engine, schema: str | None = None, metadata: MetaData | None = None,
+                 ignore_tables: list[str] | None = None, include_tables: list[str] | None = None,
                  sample_rows_in_table_info: int = 3, indexes_in_table_info: bool = False,
-                 custom_table_info: Optional[dict] = None, view_support: bool = False, max_string_length: int = 300,
-                 mschema: Optional[MSchema] = None, db_name: Optional[str] = ''):
+                 custom_table_info: dict | None = None, view_support: bool = False, max_string_length: int = 300,
+                 mschema: MSchema | None = None, db_name: str | None = ''):
         super().__init__(engine, schema, metadata, ignore_tables, include_tables, sample_rows_in_table_info,
                          indexes_in_table_info, custom_table_info, view_support, max_string_length)
 
         self._db_name = db_name
         # Dictionary to store table names and their corresponding schema
-        self._tables_schemas: Dict[str, str] = {}
+        self._tables_schemas: dict[str, str] = {}
 
         # If a schema is specified, filter by that schema and store that value for every table.
         if schema:
@@ -50,19 +49,19 @@ class SchemaEngine(SQLDatabase):
         """Return M-Schema"""
         return self._mschema
 
-    def get_pk_constraint(self, table_name: str) -> Dict:
+    def get_pk_constraint(self, table_name: str) -> dict:
         return self._inspector.get_pk_constraint(table_name, self._tables_schemas[table_name] )['constrained_columns']
 
     def get_table_comment(self, table_name: str):
         try:
             return self._inspector.get_table_comment(table_name, self._tables_schemas[table_name])['text']
-        except:    # sqlite does not support comments
+        except NotImplementedError:    # sqlite does not support comments
             return ''
 
-    def default_schema_name(self) -> Optional[str]:
+    def default_schema_name(self) -> str | None:
         return self._inspector.default_schema_name
 
-    def get_schema_names(self) -> List[str]:
+    def get_schema_names(self) -> list[str]:
         return self._inspector.get_schema_names()
 
     def get_foreign_keys(self, table_name: str):
@@ -96,7 +95,7 @@ class SchemaEngine(SQLDatabase):
             fks = self.get_foreign_keys(table_name)
             for fk in fks:
                 referred_schema = fk['referred_schema']
-                for c, r in zip(fk['constrained_columns'], fk['referred_columns']):
+                for c, r in zip(fk['constrained_columns'], fk['referred_columns'], strict=True):
                     self._mschema.add_foreign_key(table_with_schema, c, referred_schema, fk['referred_table'], r)
 
             fields = self._inspector.get_columns(table_name, schema=self._tables_schemas[table_name])
@@ -113,7 +112,7 @@ class SchemaEngine(SQLDatabase):
 
                 try:
                     examples = self.fectch_distinct_values(table_name, field_name, 5)
-                except:
+                except Exception:
                     examples = []
                 examples = examples_to_str(examples)
 

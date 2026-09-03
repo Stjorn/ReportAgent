@@ -27,6 +27,17 @@ class MemoryStoreTests(unittest.TestCase):
         store.clear("s")
         self.assertEqual(store.get("s").query_reports, [])
 
+    def test_get_returns_snapshot_and_history_is_bounded(self):
+        store = InMemoryStore(max_exchanges=2, max_chars=100)
+        memory = store.get("s")
+        for index in range(3):
+            memory.add_query_result(f"q{index}", f"r{index}")
+        store.save("s", memory)
+        snapshot = store.get("s")
+        snapshot.add_query_result("not-saved", "not-saved")
+        persisted = store.get("s")
+        self.assertEqual([item["query"] for item in persisted.query_reports], ["q1", "q2"])
+
 
 if __name__ == "__main__":
     unittest.main()
