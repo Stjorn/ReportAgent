@@ -5,9 +5,15 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = PACKAGE_ROOT.parent
+LOCAL_DIR = PROJECT_ROOT / ".local"
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+def _resource_dir(name: str, default: Path) -> Path:
+    """Resolve .env paths from the checkout, even if the service starts elsewhere."""
+    return (PROJECT_ROOT / (os.getenv(name) or default)).resolve()
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -68,10 +74,11 @@ DB_MAX_RESULT_ROWS = _env_int("DB_MAX_RESULT_ROWS", 500)
 DB_MAX_SQL_CHARS = _env_int("DB_MAX_SQL_CHARS", 20000)
 DB_ENFORCE_READ_ONLY_ACCOUNT = _env_bool("DB_ENFORCE_READ_ONLY_ACCOUNT", True)
 
-CHROMA_DB_DIR = Path(os.getenv("CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_db")).resolve()
-LTM_CHROMA_DB_DIR = Path(os.getenv("LTM_CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_ltm")).resolve()
-RULES_CHROMA_DB_DIR = Path(os.getenv("RULES_CHROMA_DB_DIR", PACKAGE_ROOT / "rag" / "chroma_rules")).resolve()
-HF_MODEL_DIR = Path(os.getenv("HF_MODEL_DIR", PACKAGE_ROOT / "models" / "bge-small-zh")).resolve()
+CHROMA_DB_DIR = _resource_dir("CHROMA_DB_DIR", LOCAL_DIR / "chroma" / "chroma_db")
+LTM_CHROMA_DB_DIR = _resource_dir("LTM_CHROMA_DB_DIR", LOCAL_DIR / "chroma" / "chroma_ltm")
+RULES_CHROMA_DB_DIR = _resource_dir("RULES_CHROMA_DB_DIR", LOCAL_DIR / "chroma" / "chroma_rules")
+HF_MODEL_DIR = _resource_dir("HF_MODEL_DIR", LOCAL_DIR / "models" / "bge-small-zh")
+QWEN_MODEL_DIR = _resource_dir("QWEN_MODEL_DIR", LOCAL_DIR / "models" / "qwen3-0_6b")
 
 NEO4J_URI = os.getenv("NEO4J_URI", "")
 NEO4J_USER = os.getenv("NEO4J_USER", "")

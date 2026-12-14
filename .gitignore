@@ -3,7 +3,47 @@
 .env.*
 !/.env.example
 
-# Private docs
+# Machine-local data and training outputs
+/.local/
+outputs/
+checkpoints/
+checkpoint-*/
+runs/
+lora_adapter/
+merged_model/
+adapter_model.bin
+adapter_config.json
+training_args.bin
+training_config.json
+trainer_state.json
+optimizer.pt
+scheduler.pt
+rng_state*.pth
+
+# Experiment exports are private unless explicitly shipped with the project.
+/experiments/**/*.jsonl
+/experiments/**/*.jsonl.*
+/experiments/**/*.json.bak
+/experiments/**/*.csv
+/experiments/**/*.tsv
+/experiments/**/*.xlsx
+/experiments/**/*.parquet
+/experiments/**/*.sqlite*
+/experiments/**/*.db
+/experiments/**/*.db-*
+/experiments/finetune/data/**/*.json
+/experiments/evaluation/**/*.json
+/experiments/evaluation/results/
+!/experiments/finetune/data/seeds.example.jsonl
+!/experiments/finetune/data/train.jsonl
+!/experiments/finetune/data/validation.jsonl
+!/experiments/finetune/data/eval_cases.jsonl
+!/experiments/finetune/data/hydrology.sqlite3
+!/experiments/evaluation/eval_cases.example.jsonl
+
+# Local documentation and nested READMEs (keep the root README)
+/docs/
+/*/**/[Rr][Ee][Aa][Dd][Mm][Ee].[Mm][Dd]
 技术文档.md
 
 # Python cache / build artifacts
@@ -34,14 +74,18 @@ junit.xml
 wandb/
 
 # Local vector DB artifacts
+NL2SQL/schema_cache/schema.json.tmp
 NL2SQL/rag/chroma_db/
 NL2SQL/rag/chroma_ltm/
 NL2SQL/rag/chroma_rules/
 
 # Local model weights are deployment artifacts, not source code
-NL2SQL/models/*
-!NL2SQL/models/README.md
+NL2SQL/models/
 NL2SQL/hf_models/
+pytorch_model*.bin
+pytorch_model*.bin.index.json
+*.safetensors.index.json
+*.gguf
 *.ckpt
 *.onnx
 *.safetensors
@@ -68,8 +112,10 @@ env/
 .idea/
 .vscode/
 
+# Legacy local output paths
+NL2SQL/evaluation/results/
+back/
+
 # OS files
 .DS_Store
 Thumbs.db
-NL2SQL/evaluation/results/
-NL2SQL/finetune/outputs/

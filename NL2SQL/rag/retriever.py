@@ -20,7 +20,7 @@ class LocalBGEEmbeddings(Embeddings):
         model_path = Path(model_name)
         if not model_path.exists():
             raise RuntimeError(
-                f"Embedding 模型不存在: {model_path}. 请按 NL2SQL/models/README.md 准备模型。"
+                f"Embedding 模型不存在: {model_path}. 请按 docs/本地模型.md 准备模型。"
             )
         self.model = SentenceTransformer(str(model_path))
         self._lock = threading.RLock()

@@ -43,10 +43,7 @@ class SchemaGraphQuery:
             )
 
     def find_paths(self, start_column: str, end_column: str, limit: int = 5):
-        """
-        查找两列之间的最短路径（返回列节点路径）
-        自动补齐 schema 前缀
-        """
+        """按配置补齐列名的 schema，在五跳内查找最短路径，路径可经过表和列节点。"""
         start_column = qualify_column_name(start_column)
         end_column = qualify_column_name(end_column)
 

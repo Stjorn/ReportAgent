@@ -26,7 +26,7 @@ def _connect_args(uri: str) -> dict[str, Any]:
 
 
 def create_database_engine(uri: str | None = None) -> Engine:
-    """Create a pooled engine with bounded connection and statement execution."""
+    """按驱动设置连接超时；仅在游标支持 timeout 时设置语句超时。"""
 
     database_uri = (uri or DB_URI).strip()
     if not database_uri:

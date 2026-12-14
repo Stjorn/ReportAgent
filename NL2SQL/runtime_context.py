@@ -17,9 +17,12 @@ def _resolve_timezone(name: str) -> ZoneInfo:
 def build_hidden_system_context(
     timezone: str = "Asia/Shanghai",
     extra_notes: str | None = None,
+    *,
+    now: datetime | None = None,
 ) -> str:
     """Return per-request context that is intentionally excluded from memory."""
-    now = datetime.now(_resolve_timezone(timezone))
+    zone = _resolve_timezone(timezone)
+    now = datetime.now(zone) if now is None else now.astimezone(zone)
     iso_date = now.strftime("%Y-%m-%d")
     iso_time = now.strftime("%H:%M:%S %Z")
     base = [

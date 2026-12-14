@@ -1,1 +1,3 @@
--r ../requirements.txt
+# Run from NL2SQL/: python -m pip install -r requirements.txt
+# From the repository root, use the root requirements.txt instead.
+-e ..[training,dev]

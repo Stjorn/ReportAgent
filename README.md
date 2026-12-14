@@ -1,448 +1,443 @@
-# Report-Agent —  基于 NL2SQL 的报告生成智能体 
+这是前段时间做的一个水文局的项目，先说一下他们那边的项目初衷吧：实际业务中，一份报告的撰写需要以真实数据为依据，而这些数据通常由各个监测站自动采集并存入数据库。他们那边存在的情况就是很多业务熟练的基层人员不懂 SQL 语法，很难独立完成数据查询去写报告，只能请技术人员协助。但很多技术人员又不是很懂业务，所以双方需要大量的沟通配合才能完成一份报告。而这种报告他们每天都要写，就很浪费时间和人力。所以，他们希望这个项目尽可能实现技术与业务的解耦，业务人员负责维护报告模板，技术人员负责维护系统和数据，数据查询与报告生成则交由智能体自动完成。
 
-## 一、项目简介
+听起来好像也就那么回事，但我开发的过程中也确实是遇到了很多困难，也是费了很多心思才得到一个相对不错的效果得以交付，所以写下这篇博客记录下自己的思路。
 
-本项目面向水文局业务场景，构建了一个基于**NL2SQL**的报告生成智能体。系统能够理解用户提出的水情报告需求，自动完成意图识别、模板匹配、查询规划、数据获取与报告写作，将传统依赖人工整理的数据查询与文字编写流程转化为自动化、可追溯的智能生成流程，提升水文业务报告编制效率与规范性。
+# 01整体架构
 
-其中，项目在数据库 schema 的组织与表达上参考了阿里析言的相关设计思路，以增强查询规划和数据检索过程中的结构化约束能力。 
+这个项目其实是要回答这么一个问题：如何让智能体理解报告、查询数据并基于证据写作？
 
-## 二、系统架构
+以问题中的三个核心问点为根基，在其中加上过渡步骤，那么核心流程就很清楚了：`理解报告需求 → 拆解数据查询任务 → 从数据库获取真实数据 → 检查和整理查询结果→ 生成报告。`  从外层上看，就是一个很固定的流水线。那么使用 LangGraph 去编排其实就很适合，也方便。
 
-```
-用户自然语言报告需求
-    |
-    v
-节点1：意图识别 + 关键信息提取
-    |
-    |-- 判断请求属于 query / report / other
-    |-- 提取 report_type / time / region
-    v
-节点2：报告需求 -> 自然语言查询规划
-    |
-    |-- 读取报告模板 templates/
-    |-- 读取数据库 schema
-    |-- 结合用户需求 + 模板 + schema
-    |-- 生成一组面向 NL2SQL 的自然语言查询语句
-    v
-节点3：查询调度
-    |
-    |-- 从 plan 中按并发上限批量取出待执行查询
-    |-- 控制后续进入 NL2SQL 或最终写作节点
-    v
-节点4：NL2SQL 执行
-    |
-    |-- 接收自然语言查询
-    |-- 调用 NL2SQL的服务接口
-    |-- 进入 NL2SQL执行查询代理
-    |   |
-    |   |-- 加载数据库结构schema
-    |   |-- 将 schema 注入会话记忆
-    |   |-- 使用 qwen3-max 做工具调用与SQL生成
-    |   |-- tools:execute_sql：执行 SQL
-    |   |-- tools:retrieve_field_docs：检索字段说明
-    |   |-- tools:retrieve_rules_docs：检索业务规则
-    |   └-- tools:find_join_path：基于知识图谱查找表关联路径
-    |   
-    |-- 输出查询结果
-    v
-节点5：查询结果检查
-    |
-    |-- 判断结果状态：ok / empty / error
-    |-- 保留原始结果
-    |-- 记录 warnings / errors / evidence_summary
-    v
-节点6：报告生成
-    |
-    |-- 汇总查询结果、提纲、模板信息
-    |-- 生成报告正文
-    |-- 追加查询证据、风险提示、失败信息
-    v
-最终输出：水情报告 / 查询结果
-```
+基于以上思路，我使用 LangGraph 将整个整个报告生成过程拆成了五个相对独立的节点：
 
-## 三、代码结构
+<img src="https://fastly.jsdelivr.net/gh/Stjorn/image_bed@main/images/20261215022224100.png" alt="mermaid-diagram" style="zoom: 50%;" />
+
+
+
+第一个节点负责判断用户是在进行普通数据查询，还是要求生成一份完整报告，同时提取报告类型、时间和区域等信息。
+
+如果用户需要生成报告，第二个节点会读取对应的报告模板，并结合用户要求和数据库结构，将报告拆成若干条自然语言查询任务放到队列中。（过去需要业务人员临时向技术人员解释的需求，现在可以逐渐沉淀到报告模板的额外说明中。）
+
+第三个节点调用 NL2SQL 服务，批量处理队列中的自然语言查询，转换为 SQL，并在数据库中执行。
+
+第四个节点检查查询结果，将其区分为正常结果、空结果和执行错误，同时保留原始结果、证据摘要及风险信息。对异常结果尝试调整 Query 插回队列进行有限次重试。
+
+第五个节点汇总用户需求、报告模板、查询结果和异常信息，生成最终报告。
+
+这种拆分方式的好处是，每个阶段都有明确的职责。任务失败时可以判断问题出在需求规划、NL2SQL 还是报告写作，而不是把所有逻辑都塞进一个很长的 Prompt 中。
+
+下面是 State 的设计，我觉得这个是最能决定整个 Graph 是否好用的东西：
 
 ```
-report_agent/
-├── graph.py                 # 主流程图定义与 WebSocket 执行入口
-├── node.py                  # 节点1~节点6的核心实现
-├── template_planner.py      # 节点2：模板读取、请求提取、查询规划
-├── report_writer.py         # 节点6：报告正文生成
-├── helper.py                # 通用工具函数、路由逻辑、附录构建
-├── state.py                 # LangGraph 共享状态定义
-├── readme.md                # 本文档
-├── .env                     # 环境配置
-├── templates/               # 报告模板目录
-│   └── report.md            # 日报/周报/月报模板
-├── test/                    # 测试脚本目录
-└── NL2SQL/                  # NL2SQL 核心查询能力层
-    ├── agent_mod.py         # FastAPI 接口，对外提供 /nl2sql 服务
-    ├── agent.py             # NL2SQL Agent 主逻辑：自然语言 -> SQL -> 查询结果
-    ├── get_schema_cache.py  # schema 缓存生成脚本
-    ├── runtime_context.py   # 运行时上下文
-    ├── schema_cache/        # schema 缓存层
-    │   ├── loader.py        # schema 缓存读取
-    │   └── schema.json      # 数据库 schema 缓存文件
-    ├── schema_engine/       # schema 组织与结构表达
-    │   ├── m_schema.py      # MSchema 结构定义
-    │   ├── schema_engine.py # schema 解析与组织
-    │   ├── utils.py         # schema 工具函数
-    │   └── xiyan.py         # schema 表达相关代码
-    ├── rag/                 # 字段说明、规则文档等检索增强
-    │   ├── loader.py        # 文档分块
-    │   ├── retriever.py     # 检索器
-    │   └── embedder.py      # 向量化组件
-    │  
-    ├── knowledge_graph/     # 表关系图与 join 路径查找
-    │   ├── graph_builder.py # 表关系图构建脚本
-    │   ├── graph_query.py   # join 路径查询
-    │   └── table_relations.json
-    ├── config/
-    │   └── settings.py      # 配置文件
-    └── docs/
-        └── schema_doc.md    # schema字段说明文档
+class GraphState(TypedDict):
+    """
+    LangGraph 在节点之间传递的统一状态。
+
+    字段说明：
+    - goal: 用户原始输入。
+    - plan: 尚未执行的自然语言查询队列，scheduler 每轮取出一条。
+    - current_query: 当前准备发送给 NL2SQL 的单条查询。
+    - results: 已完成查询的结果列表，每项为 {"query": str, "result": str}。
+    - iterations: 调度轮次计数，便于排查流程是否重复回环。
+    - done: 是否已经没有剩余查询需要执行。
+    - final_report: 最终输出文本；query 场景下是结果汇总，report 场景下是报告正文及附录。
+    - all_queries_snapshot: 查询任务全量快照，用于写报告时按原顺序对齐结果。
+    - meaning: 意图分类结果，取值通常为 query / report / other。
+    - template_name: 报告场景下选中的模板名称。
+    - report_type: 预留字段，后续可用于区分周报、月报等报告类型。
+    - time: 从用户输入中提取到的时间提示。
+    - errors: 查询或归纳阶段确认失败的问题列表。
+    - warnings: 空结果、补查、口径风险等非致命提示。
+    - evidence_summary: 每条查询沉淀出的证据信息，保留 query / status / 原始 result，供最终输出说明“哪些结论有数据支撑”。
+    - outline: 报告提纲或查询任务纲要，供写作和最终展示使用。
+    - review_retry_counts: 记录每条原始查询已经触发过几次补查，避免无限循环。
+    """
+
+    goal: str
+    plan: list[str]
+    current_query: str | None
+    current_queries: list[str]
+    pending_review_start: int
+    results: list[dict[str, Any]]
+    iterations: int
+    done: bool
+    final_report: str
+    all_queries_snapshot: list[str]
+    meaning: str | None
+    template_name: str | None
+    template_text: str | None
+    report_type: str | None
+    time: str | None
+    region: str | None
+    query_tasks: list[dict[str, Any]]
+    errors: list[str]
+    warnings: list[str]
+    evidence_summary: list[dict[str, Any]]
+    outline: list[str]
+    review_retry_counts: dict[str, int]
+    session_id: str
 ```
 
-## 四、关键设计
+整体架构就是这样，到这儿已经很清晰了。下面我会着重讲 NL2SQL 这一块儿，因为其他四个节点确实是没啥好单独说的，很简单，知道他们在整个项目中的定位就能知道怎么做。
 
-### 4.1 基于状态图的主流程编排
+# 02NL2SQL
 
-项目主流程使用 **LangGraph** 组织为 6 个明确节点：
+NL2SQL 这里我是单独做成了一个基于 ReAct 的智能体，是借助 LangChian 快速搭建的。我也尝试过将自然语言和数据库结构直接扔给 LLM 生成 SQL，但结果确实是惨不忍睹，用 GPT4 这种强模型在甲方提供的验证集上跑，也只有大概百分之五十的准确率。复盘下来，准确率主要是卡在下面三个问题上：
 
-1. 意图分析
-2. 模板选择与查询拆解
-3. 查询调度
-4. `NL2SQL` 执行
-5. 结果检查
-6. 最终输出
-
-这种设计把“理解需求”“规划查询”“执行查询”“检查结果”“生成报告”拆成了职责单一的阶段，带来的好处是：
-
-- 各节点输入输出边界清晰，便于单独测试和排查。
-- `query` 与 `report` 两类请求可以复用同一条主流程，只在节点内部做分支。
-- 状态统一保存在 `GraphState` 中，能够在流程末尾生成完整的可追溯输出。
-
-### 4.2 查询与报告双模式统一处理
-
-系统支持两类核心请求：
-
-- **直接查询**：例如“查询昨天各站点最大雨量”。
-- **报告生成**：例如“生成今天的水情日报”。
-
-在节点 1 中，系统会先判断请求属于 `query`、`report` 或 `other`。其中：
-
-- `query` 模式会直接生成一条待执行查询，进入查询流程。
-- `report` 模式会继续做模板选择、提纲生成和查询规划。
-- `other` 模式会提前结束，避免无意义地进入后续查询链路。
-
-这种统一入口设计减少了重复实现，也避免了“先判断请求类型，再切换完全不同子系统”的维护成本。
-
-### 4.3 NL2SQL 智能体执行链路
-
-本项目最核心的部分是 `NL2SQL` 子系统。该系统基于**LangChain**框架实现，并未将自然语言直接交由大模型 “生成一条 `SQL`”，而是采用 `ReAct`的推理范式，把 SQL 生成过程拆成“理解需求 -> 获取约束 -> 路径规划 -> 执行查询 -> 规则过滤”几个阶段。也就是说，`LLM` 先基于当前问题进行推理，再按需调用工具获取外部信息，最后在观察工具返回结果后继续推进后续步骤。
-
-整体执行链路如下：
-
-1. 分析自然语言查询需求，识别涉及的指标、表和字段。
-2. 调用 `retrieve_field_docs` 检索字段说明，避免误解字段语义。
-3. 调用 `find_join_path` 查找表间 `join` 路径，确定多表连接关系。
-4. 生成面向 `SQL Server` 的 `SQL` 语句。
-5. 调用 `execute_sql` 执行 `SQL`，并返回结果。
-6. 调用 `retrieve_rules_docs` 检索业务规则，对结果口径做补充约束。
-
-这一设计的重点在于：`LLM` 主要负责 `ReAct` 过程中的推理与调度，真正和数据库、字段文档、规则知识、关系图谱打交道的动作全部通过工具完成。这样既保留了大模型在复杂查询分解和 `SQL` 规划上的灵活性，也尽量减少了“模型凭空猜字段、猜表关系、猜业务规则”的问题。
-
-### 4.4 Schema、RAG 与知识图谱协同约束
-
-为了提高 `NL2SQL` 的正确率，项目在 `SQL` 生成前引入了三层约束信息：
-
-#### 1. Schema 解析与缓存
-
-- `SchemaEngine` 会从数据库中提取表结构、字段信息和外键关系，并组织成统一的 `MSchema` 表示。
-- `get_schema_cache.py` 会把解析结果预热到 `schema_cache/schema.json` 中，供运行时直接加载。
-- 这样做可以避免在每次查询时重复扫描数据库元数据，并为 LLM 提供更快、更稳定的结构化 schema 输入。
-
-#### 2. 字段说明与规则检索
-
-- `retrieve_field_docs` 基于 `docs/schema_doc.md` 构建的 `Chroma` 向量库检索字段说明。
-- 这一步的目标是解决“字段名看起来像一个意思，实际业务含义却不同”的问题。
-- `retrieve_rules_docs` 则从规则知识库中检索业务规则、统计口径和结果过滤依据。
-
-#### 3. Neo4j 路径规划
-
-- `find_join_path` 会在 Neo4j 图数据库中寻找两列之间的最短路径。
-- 图谱节点由 `Table` 和 `Column` 组成，关系包括 `HAS_COLUMN` 和 `FOREIGN_KEY_TO`。
-- 图谱关系不仅包含数据库原生外键，也支持通过 `table_relations.json` 补充人工维护的外键关系。
-
-这三部分一起作用，形成了“数据库结构约束 + 字段语义约束 + 表关系约束”的协同机制，是本项目 `NL2SQL` 能够稳定生成可执行 SQL 的关键。
-
-### 4.5 会话记忆与查询稳定性
-
-`NL2SQL` 智能体内部维护了一套轻量的会话记忆：
-
-- schema 是进程级只读缓存，不写入任何用户会话。
-- 会话只保存有上限的历史查询与结果；多进程部署时可使用 Redis，并通过分布式锁串行化同一会话请求。
-
-这种设计带来两个直接收益：
-
-- 连续追问时，模型可以利用前面的查询上下文理解“刚才那个结果”“和上一次相比”等表达。
-- schema 只需要在初始化时装载一次，避免重复拼接，降低上下文噪声。
-
-同时，系统还做了几项稳定性处理：
-
-- SQL 执行结果会做长度截断，避免工具返回过长内容撑爆上下文。（目前为截断而非压缩，后续可优化）
-- 查询结果检查节点会把结果分类为 `ok / empty / error`，把失败和空结果显式沉淀为 `warnings` 与 `errors`。
-- 意图分析和结果检查都提供了本地回退规则，在模型异常时仍可继续运行。
-
-### 4.6 模板规划与最终报告生成
-
-相较于 `NL2SQL`，报告生成部分只做两件事：
-
-1. 将报告需求拆成一组自然语言查询任务。
-2. 基于查询结果、提纲、模板和证据摘要生成最终报告。
-
-这里的设计重点不是让模型直接“自由写作”，而是让报告生成严格建立在 `NL2SQL` 已经拿到的数据证据之上。最终输出还会追加查询证据、风险提示和失败信息，保证报告结果可追溯、可解释。
-
-## 五、环境依赖
-
-### 5.1 Python 依赖
-
-```powershell
-conda activate sqldata
-python -m pip install -e ".[training,dev]"
-```
-
-### 5.2 环境变量（.env）
-
-| 变量名 | 说明 |
-| --- | --- |
-| `DB_URI` | SQL Server 连接串，用于 NL2SQL 查询数据库 |
-| `DB_SCHEMA` | 数据库默认 schema 名 |
-| `NL2SQL_INCLUDE_TABLES` | 允许查询的表白名单，逗号分隔 |
-| `DASHSCOPE_APIKEY` | 阿里百炼 API Key，用于调用 Qwen 模型 |
-| `BASE_URL` | DashScope 兼容接口地址 |
-| `NL2SQL_MODEL` | NL2SQL 模块使用的模型名称 |
-| `MODEL` | 主流程使用的模型名称 |
-| `NL2SQL_URL` | NL2SQL 服务接口地址 |
-| `CHROMA_DB_DIR` | 数据库字段说明的Chroma 向量库目录 |
-| `RULES_CHROMA_DB_DIR` | 规则知识库的 Chroma 向量库目录 |
-| `HF_MODEL_DIR` | 本地 HuggingFace 向量模型目录 |
-| `NEO4J_URI` | Neo4j 图数据库连接地址 |
-| `NEO4J_USER` | Neo4j 用户名 |
-| `NEO4J_PASSWORD` | Neo4j 密码 |
-| `NEO4J_DATABASE` | Neo4j 数据库名，留空使用服务默认值 |
-| `REDIS_URL` | 可选的跨进程会话存储；留空使用单进程内存 |
-| `NL2SQL_SERVICE_API_KEY` | 可选的 NL2SQL 服务访问密钥 |
-| `REPORT_WS_API_KEY` | 可选的报告 WebSocket 消息级访问密钥 |
-| `KNOWLEDGE_DB_HOST` | 可选 MySQL 规则库主机地址 |
-| `KNOWLEDGE_DB_PORT` | 可选 MySQL 规则库端口 |
-| `KNOWLEDGE_DB_USER` | 可选 MySQL 规则库用户名 |
-| `KNOWLEDGE_DB_PASSWORD` | 可选 MySQL 规则库密码 |
-| `KNOWLEDGE_DB_NAME` | 可选 MySQL 规则库数据库名 |
-
-### 5.3 模型使用
-
-| 模型           | 用途         | 说明                                           |
-| -------------- | ------------ | ---------------------------------------------- |
-| `qwen3-max`    | NL2SQL 模型  | 用于该服务ReAct 循环中的推理与决策             |
-| `qwen-plus`    | 主流程模型   | 用于意图分析、模板规划、查询结果检查和报告生成 |
-| `bge-small-zh` | 向量检索模型 | 用于 RAG                                       |
-
-默认运行链路通过阿里云百炼 DashScope 接口调用模型；`NL2SQL/finetune/` 另提供可选的学生模型微调与服务链路。
-
-## 六、复现步骤
-
-### 6.1 环境准备
-
-1. 安装软件Neo4j Desktop 2，创建一个图数据库
-
-2. 复制 `.env.example` 为 `.env`，配置数据库、模型和 `NL2SQL_INCLUDE_TABLES`。数据库账号必须为专用只读账号。
-
-3. 在 `sqldata` 环境安装依赖：`python -m pip install -e ".[training,dev]"`
-
-4. `templates/`下配置报告模板
-
-5. `docs/schema_doc.md`中补充表字段说明，格式参数示例：
+1. 首先就是复杂 SQL 的生成易出错。一个很简单的自然查询语句比如 “成都今日最大雨量是多少，出现在哪个监测站？” ，往往对应的是却是挺复杂的SQL语句。即使大模型对数据库本身理解没问题，这么长的 SQL 语句能完全生成正确也是纯看运气。
 
    ```
-   ### 表名：dbo.ST_PPTN_R
-   降水量表用于存储时段降水量和日降水量。
-   表结构各字段描述如下：
-   1. STCD (测站编码)：测站编码具有唯一性，由数字和大写字母组成的 8 位字符串。
-   2. TM (时间)：降水量值的截止时间。
-   3. DRP (时段降水量)：表示指定时段内的降水量，计量单位为 mm。
-   4. INTV (时段长)：描述测站所报时段降水量的统计时段长度。数据存储的格式是 HH.NN，其中 HH 为小时数，取值为 00～23；NN 为分钟数，取值为 01～59。当降水历时为整小时数时，可只列小时数。
-   5. PDR (降水历时)：描述指定时段的实际降雨时间。数据存储的格式是 HH.NN。日降水量：1d 累计的降水量，计量单位为 mm。
-   6. WTH (天气状况）：时间字段截至时刻的天气状况，用代码表示。5=“雪”，6=”雨夹雪“，7=”雨“，8=”阴“，9=”晴“
-   7. GGMD (观测方式)：信息观测或采集的方式，“0”或“空值”表示自动监测，“1”表示人工监测。
+   WITH StationRainfall AS (
+       SELECT
+           p.STCD,
+           RTRIM(s.STNM) AS STNM,
+           SUM(COALESCE(p.DRP, 0)) AS TOTAL_RAINFALL
+       FROM dbo.ST_PPTN_R AS p
+       INNER JOIN dbo.ST_STBPRP_B AS s
+           ON p.STCD = s.STCD
+       INNER JOIN dbo.ST_ADDVCD_D AS a
+           ON s.ADDVCD = a.ADDVCD
+       WHERE p.TM >= CONVERT(date, GETDATE())
+         AND p.TM < DATEADD(day, 1, CONVERT(date, GETDATE()))
+         AND (
+             RTRIM(a.ADDVNM) LIKE N'%成都%'
+             OR RTRIM(a.ADDVCD) LIKE '5101%'
+         )
+       GROUP BY
+           p.STCD,
+           s.STNM
+   )
+   SELECT TOP (1) WITH TIES
+       STNM AS 监测站名称,
+       TOTAL_RAINFALL AS 今日累计雨量毫米
+   FROM StationRainfall
+   ORDER BY TOTAL_RAINFALL DESC;
    ```
 
-6. 如需 MySQL 规则库，在确认目标实例允许重建表后运行 `python -m NL2SQL.run_waterknow --force`
+2. 上条是在说 “大模型对数据库本身理解没问题” 时存在的问题，但事实却是大模型对数据库理解这块儿一直就很不稳定。其中一个常见的幻觉就是字段理解：上面展示的那条SQL，涉及了六个字段`STCD`、`TM`、`DRP`、`STNM`、`ADDVCD`、`ADDVNM`，虽然这些字段的含义在水文行标里白纸黑字写的清清楚楚，一般是会出现在大模型的训练集中的，但在复杂任务中，大模型有时候却还是会忘记某个字段的意思，产生错误理解，那么整条 SQL 全完了。
 
-7. 运行 `python -m NL2SQL.get_schema_cache` 缓存数据库结构
+3. 另一个常见的幻觉就是跨表关联关系：还是一回事，虽然数据库结构已经给到大模型的提示词中，但无法保证大模型每次都能从庞大的 Schema 中精准整理出此次查询涉及到的表间关系。
 
-8. 运行 `python -m NL2SQL.rag.embedder` 建立向量库。重复执行会同步当前文档集，不会累积重复记录。
+所以，复杂SQL要拆解；关键认知不能依赖模型记忆，也不能依赖模型推理。这就是我想把 NL2SQL 单独做成一个 ReAct Agent 的原因。在这个 Agent 中，我把 SQL 生成过程拆成 `“理解需求 -> 获取约束 -> 路径规划 -> 执行查询 -> 规则过滤”` 几个阶段。LLM 先基于当前问题进行推理，再按需调用工具获取外部信息，最后在观察工具返回结果后继续推进后续步骤。
 
-9. 打开 Neo4j 并运行 `python -m NL2SQL.knowledge_graph.graph_builder` 构建知识图谱。构建在单个事务内替换项目命名空间；失败时保留旧图。从旧版升级后必须重建一次。
+这样既保留了大模型在复杂查询分解和 SQL 规划上的灵活性，也尽量减少了“模型凭空猜字段、猜表关系、猜业务规则”的问题。
 
-### 6.2 本地调试
+这里贴一下我的 system prompt，我在其中借鉴了 CoT 的分步思考方式，同时结合 ReAct 对工具调用顺序进行了约束，正好方便概览下这个子系统的整体思路：
 
-```bash
-# 进入项目目录
-cd E:\Work\ReportAgent
+```
+system_prompt = """
+你是一个智能数据查询系统，能够理解自然语言查询，根据数据库的 schema 生成准确的 SQL 查询并执行。你需要执行以下步骤：
+1. **分析查询需求**：从用户的自然语言查询中识别出涉及的表和字段。
+2. **使用图谱进行路径规划**：一旦识别出涉及的表和字段，你需要使用工具`find_join_path`查找这些表的字段的连接关系。具体来说，使用图谱中的外键关系（如 `FOREIGN_KEY_TO`）来推断这些表应该如何连接。
+3. **获取字段解释**：在生成 SQL 查询之前，使用工具`retrieve_field_docs` 获取表中涉及字段的详细解释。这一步非常重要，确保你理解每个字段的含义。不要直接猜测字段含义，必须根据字段文档内容来判断。在理解所有字段含义后，思考是否要补充生成SQL所需要的字段。
+4. **生成 SQL 查询**：结合路径规划的信息和字段说明，生成一个 sqlserver 支持的有效 SQL 查询。
+5. **执行 SQL 查询**：生成的 SQL 查询将通过工具`execute_sql` 执行，并返回查询结果。
+6. **过滤查询结果**：在最后一次执行SQL查询得到输出结果后，必须使用工具`retrieve_rules_docs`获取过滤规则，过滤输出结果，并将过滤后的数据作为最终结果输出。
+### 工具 ###
+- **retrieve_field_docs**：获取字段的详细解释，必须在生成 SQL 之前调用。
+- **find_join_path**：根据两个列名返回它们之间的连接路径，帮助确定表之间的关系。
+- **execute_sql**：接受一个 SQL 语句并执行，返回执行结果。
+- **retrieve_rules_docs**：根据用户输入的自然语言返回相关数据规则，用于过滤sql查询结果。
 
-# 1. 启动 NL2SQL 服务
-python -m uvicorn NL2SQL.agent_mod:app --host 0.0.0.0 --port 8001
-
-# 2. 检查 NL2SQL 服务健康状态
-curl http://127.0.0.1:8001/health
-
-# 3. 调试 NL2SQL 单条查询
-curl -X POST http://127.0.0.1:8001/nl2sql \
-  -H "Content-Type: application/json" \
-  -d "{\"query\": \"查询昨天各站点最大雨量\"}"
-
-# 4. 启动主流程 WebSocket 服务
-python graph.py
+### 上下文信息 ###
+- 使用 **数据库 schema** 来识别涉及的表和字段。
+- 使用 **历史查询和结果** 来帮助理解用户的意图。如果用户提到“上一个查询”或“刚才的结果”，请结合这些历史信息来生成 SQL。
+### 重要要求 ###
+1. **先获取表和字段信息**：你需要先识别查询中涉及的表和字段。可以从上下文中推测查询需求，或者直接从查询中提取出需要的表和字段。
+2. **图谱推理**：通过`find_join_path`计算表和字段之间的连接关系。
+3. **字段解释**：通过 `retrieve_field_docs` 获取字段的具体意义，避免误解字段的含义。不要直接猜测字段含义，必须根据字段文档内容来判断。在理解所有字段含义后，思考是否要补充生成SQL所需要的字段。
+4. **生成SQL语句**：基于所有信息，生成符合查询需求的 SQL 语句。
+5. **执行SQL语句**：通过`execute_sql`执行SQL语句并返回数据。无论何时你草拟了 SQL，都必须调用工具 execute_sql 执行该 SQL。不得凭空给出查询结果。给出最终答案前，至少完成一次 execute_sql。
+"""
 ```
 
-启动后默认监听：
+## 021Schema解析引擎
 
-- NL2SQL 服务：`http://127.0.0.1:8001`
-- WebSocket 主流程：`ws://localhost:8080`
+数据库 schema 的组织与表达上我是参考了阿里析言的相关设计思路。其在系统架构中的位置如下：
 
-如果只想验证 NL2SQL 子模块，执行前 3 步即可。
-
-如果要联调整个报告生成流程，可连接 `ws://localhost:8080`。未配置 `REPORT_WS_API_KEY` 时可发送纯文本问题，例如：
-
-```text
-生成今天的水情日报
+```
+数据库
+    ↓
+SchemaEngine (元数据提取) ⭐
+    ↓  
+MSchema (标准化表示)
+    ↓
+下游使用
 ```
 
-## 七、API 接口
+系统首先通过 SQLAlchemy 连接数据库，并利用数据库元数据接口读取白名单内的表结构，包括：表名和表注释；字段名和数据类型；主键、外键；是否允许为空；默认值和自增信息；字段注释；少量字段示例值 这些。随后将这些信息组织成统一的 `MSchema` 对象，并转换为更适合放入大模型上下文的文本形式。例如：
 
-本项目当前包含两类接口：
-
-1. `NL2SQL` 子服务接口：基于 `FastAPI`，对外提供自然语言查询能力。
-2. 主流程接口：基于 `WebSocket`，负责串联意图识别、模板规划、NL2SQL 查询、结果检查与最终报告生成。
-
-### 7.1 NL2SQL 子服务
-
-服务默认地址：`http://127.0.0.1:8001`
-
-#### GET /health
-
-- **用途**：检查 `NL2SQL` 服务是否正常启动。
-- **请求示例**：
-
-```bash
-curl http://127.0.0.1:8001/health
+```
+# Table: dbo.ST_PPTN_R
+[
+(STCD: CHAR, Primary Key, Examples: [...]),
+(TM: DATETIME, Primary Key, Examples: [...]),
+(DRP: NUMERIC, Examples: [0.4, 13.5, 7.0])
+]
 ```
 
-- **返回示例**：
+为了避免每次查询都重新连接数据库并解析结构，需要维护者提前运行预热脚本，将解析后的结构化对象和文本内容写入 `schema.json` 缓存。运行时的 NL2SQL 智能体只读取缓存，不用再扫描数据库，从而降低查询延迟并保持 Schema 输入稳定。
 
-```json
-{"status":"ok"}
+## 022Tools
+
+能看到，这个 Agent 我一共是配了四个工具：
+
+1. **retrieve_field_docs：检索字段说明**
+
+   该工具接收模型根据数据库 Schema 识别出的候选表名，并从预先维护在 MySQL 中的字段文档表中，按表名精确查询相关字段的业务含义、单位和取值说明等信息。它主要解决我上面提到的问题2：字段理解幻觉。
+
+2. **`find_join_path`：查找表关联路径**
+
+   该工具接收起点字段和终点字段，例如：`dbo.ST_PPTN_R.STCD`、`dbo.ST_ADDVCD_D.ADDVCD`。系统将数据库中的表、字段和外键关系预先构建到 Neo4j 图数据库中，再通过 `allShortestPaths` 查询两个字段之间的最短路径。查询结果会返回路径中涉及的字段和表，帮助模型确定多表查询应该如何进行 `JOIN`。主要解决我上面提到的问题3：跨表关联关系问题。
+
+3. **`execute_sql`：校验并执行 SQL**
+
+   该工具负责执行模型生成的 SQL，但 SQL 不会直接提交给数据库，而是先经过安全校验，包括：
+
+   ①只允许 `SELECT` 或 `WITH` 查询；
+
+   ②禁止写入、删除和数据库管理操作；
+
+   ③禁止一次执行多条 SQL；
+
+   ④检查访问的表是否在白名单中；
+
+   ⑤限制 SQL 长度和查询返回行数；
+
+   ⑥进行词法校验，并在依赖可用时进行 AST 校验。
+
+   校验通过后，系统使用 SQLAlchemy 连接 SQL Server 执行查询，并以结构化 JSON 返回字段、数据行、返回数量及截断状态。结果状态分为 `ok`、`empty` 和 `error`。
+
+4. **`retrieve_rules_docs`：检索业务规则**
+
+   该工具根据用户的自然语言查询，从业务规则 Chroma 向量库中检索相关内容。系统使用本地 BGE 模型将查询向量化，再进行相似度检索，默认最多返回五条相关规则，并过滤相关度低于阈值的结果。这些规则可以包含统计口径、异常值处理方式和有效数据判断条件等。主要用于过滤脏数据和校验数据格式。
+
+
+
+到这里这个NL2SQL到底怎么做的应该也讲的很清楚了。最后举一个例子收尾：
+
+假设报告规划阶段生成了这样一条查询任务：**查询昨天各监测站的累计雨量，并找出最大雨量及对应站点**。
+
+- NL2SQL 智能体首先需要识别其中的时间范围、统计指标和分组维度。随后，它根据 Schema 判断雨量记录和监测站信息可能位于哪些表中，再检索这些表的字段说明，确认哪个字段表示雨量、哪个字段表示采集时间以及数据的计量单位。
+- 如果雨量记录表中只有站点编码，而报告需要展示站点名称，智能体还要查询站点编码与站点信息之间的关联路径。在获得足够的信息后，它才会生成 SQL，并通过执行工具提交查询。
+- 如果 SQL 执行失败，智能体可以根据工具返回错误信息修改字段名、表名或语法，然后在下一轮 ReAct 中重新执行。如果查询成功，还需要结合业务规则判断是否排除缺测值和异常值，最终再将结果返回给报告生成流程。
+- 上诉的所有步骤中，如果模型抽风，输出了不符合要求导致无法解析的格式，智能体会将解析错误重新反馈给其内部模型，让模型修正格式并重新生成合法的 Action。（这一点是通过 LangChain 自带的`handle_parsing_errors`实现的，注册 agent 的时候设为 true 就好了）。
+
+这个例子看起来只是查询一个最大值，但它实际上包含了字段理解、时间过滤、分组统计、表关联、异常值处理和安全执行等多个环节。这也是为什么 NL2SQL 不能只依赖一个 Prompt 完成。
+
+# 03私有化部署
+
+到此，报告生成智能体的开发工作是已经全部说完了的，但是目前这套方案依然是依赖云端的强 LLM API 的（一直使用的是 Qwen3-Max）。对于政企项目来说，除了准确率，还需要重视数据安全，并综合考虑部署成本和响应速度等问题。所以，需要将支撑智能体的强LLM 换成甲方显卡能接受的开源模型进行本地部署。后面和甲方沟通后，敲定了 Qwen3-32B 这个模型。但代价是效果大打折扣。
+
+## 031行为蒸馏
+
+为了能让 Qwen3-32B 的效果更接近 Qwen3-Max，这里需要通过 Qwen3-Max 轨迹蒸馏，让 Qwen3-32B 学习 Qwen3-Max 在 NL2SQL Agent 中已经验证过的执行方式。也就是经典的 Teacher-Student 范式。
+
+首先要做的是就是构造数据集。这部分我的做法思路比较常规，一个五步的流水线如下：
+
+1. 准备种子问题。每个 Seed 由一条自然语言问题、一条经过人工确认的 `expected_sql`以及描述查询类型的标签组成。例如：
+
+   ```
+   {
+     "id": "rain_station_daily_max",
+     "question": "查询昨天各监测站的累计雨量，并找出最大值及对应站点",
+     "expected_sql": "SELECT ...",
+     "tags": ["join", "aggregation", "time_filter", "top_n"]
+   }
+   ```
+
+   其中`expected_sql` 作用是作为后续执行验证的标准答案。标签用于检查训练数据的覆盖度，保证多表 Join、时间过滤、聚合、排序和极值查询等都有涉及。甲方那边是提供了三百条种子问题，后面我自己又准备了一百五十条，这样种子集的规模一共是四百五十条的样子。
+
+2. 运行 Teacher Agent 采集轨迹。这里我对每条 Seed 单开一个 Session 去调 Teacher Agent，防止上一条问题的对话历史影响当前轨迹。Teacher 对每条 Seed 按照真实的 ReAct 流程不断与工具交互，最终生成回答。中间每一步的调用和观察都被完整记录下来。
+
+3. 规范化成训练用的消息序列。运行 Teacher Agent 直接采集的轨迹是 LangChain 日志，不能直接用于 Qwen 系列训练。因此，需要把轨迹转换为 Qwen 原生 Tool Calling 支持的消息序列。一条序列示例如下：system（system prompt + MSchema schema）→ user 问题 → 每个 assistant 消息带 tool_calls，紧跟一条 tool 消息回填观察结果，最后一条 assistant 是最终回答。
+
+   ```
+   {
+     "id": "rain_station_daily_max",
+     "conversation": [
+       {
+         "role": "system",
+         "content": "你是一个 NL2SQL 智能体......"
+       },
+       {
+         "role": "system",
+         "content": "当前数据库 Schema：\n# Table: dbo.ST_PPTN_R\n..."
+       },
+       {
+         "role": "user",
+         "content": "查询昨天各监测站的累计雨量，并找出最大值及对应站点。"
+       },
+       {
+         "role": "assistant",
+         "content": "",
+         "tool_calls": [
+           {
+             "id": "call_001",
+             "type": "function",
+             "function": {
+               "name": "retrieve_field_docs",
+               "arguments": "{\"table_names\":[\"dbo.ST_PPTN_R\",\"dbo.ST_STBPRP_B\"]}"
+             }
+           }
+         ]
+       },
+       {
+         "role": "tool",
+         "tool_call_id": "call_001",
+         "name": "retrieve_field_docs",
+         "content": "ST_PPTN_R.DRP：时段降水量，单位为 mm……"
+       },
+       {
+         "role": "assistant",
+         "content": "",
+         "tool_calls": [
+           {
+             "id": "call_002",
+             "type": "function",
+             "function": {
+               "name": "find_join_path",
+               "arguments": "{\"start_column\":\"dbo.ST_PPTN_R.STCD\",\"end_column\":\"dbo.ST_STBPRP_B.STCD\"}"
+             }
+           }
+         ]
+       },
+       {
+         "role": "tool",
+         "tool_call_id": "call_002",
+         "name": "find_join_path",
+         "content": "{\"status\":\"ok\",\"tables\":[\"dbo.ST_PPTN_R\",\"dbo.ST_STBPRP_B\"]}"
+       },
+       {
+         "role": "assistant",
+         "content": "",
+         "tool_calls": [
+           {
+             "id": "call_003",
+             "type": "function",
+             "function": {
+               "name": "execute_sql",
+               "arguments": "{\"sql\":\"SELECT ...\"}"
+             }
+           }
+         ]
+       },
+       {
+         "role": "tool",
+         "tool_call_id": "call_003",
+         "name": "execute_sql",
+         "content": "{\"status\":\"ok\",\"columns\":[\"STNM\",\"TOTAL_DRP\"],\"rows\":[[\"成都站\",35.6]]}"
+       },
+       {
+         "role": "assistant",
+         "content": "昨天累计雨量最大的监测站为成都站，累计雨量为 35.6 mm。"
+       }
+     ],
+     "metadata": {
+       "final_sql": "SELECT ...",
+       "tags": [
+         "join",
+         "aggregation",
+         "time_filter",
+         "top_n"
+       ],
+       "teacher_model": "qwen3-max",
+       "teacher_latency_ms": 6250
+     }
+   }
+   ```
+
+4. 验证并过滤完整轨迹。不是所有 Teacher 轨迹都有资格进入训练集，我设置了几项硬性筛选条件：
+
+   第一，工具调用结构必须合规。`retrieve_field_docs` 必须在第一次 `execute_sql` 之前调用，`retrieve_rules_docs` 必须在最后一次 SQL 执行之后调用。这项条件用于把 NL2SQL Agent 的操作规范固化到训练数据中。
+
+   第二，最终 SQL 必须能够在真实数据库中执行成功。语法错误、字段不存在、表关联错误或未通过安全校验的轨迹直接拒绝。
+
+   第三，查询结果不能是空结果，也不能所有字段都为 `NULL`。（但这项检查只能过滤明显无效的轨迹，不能单独证明结果在业务上正确。）
+
+   第四，分别执行 Teacher 生成的候选 SQL 和人工标注的`expected_sql`，然后比较两个结果集。只有结果对齐，才能认为候选 SQL 通过验证。这里使用 `Execution Accuracy`，不要求两条 SQL 字符串完全相同，因为不同写法完全可能得到相同结果。
+
+   通过全部条件的轨迹写入 `accepted.jsonl`，并保留 Tools Schema、最终 SQL、Teacher 延迟等元数据；未通过的轨迹写入 `rejected.jsonl`，记录具体拒绝原因。拒绝集可以用来分析 Teacher 容易在哪类问题上失败，以及下一轮需要补充什么类型的种子问题。
+
+5. 最后按 assistant 决策轮拆分样本。一条轨迹是 4~6 轮的多轮对话，如果整条只算一次 loss， “那么中间某步工具选错了” 的信号就会被稀释。所以我写了一个拆分器：假设一条轨迹中有 N 个 Assistant 决策轮，就把它拆成 N 条训练样本。
+
+   ```
+   样本 1：对第一次工具选择进行监督
+   样本 2：对第二次工具选择进行监督（如果有）
+   样本 3：对 SQL 生成和 execute_sql 调用进行监督
+   ……
+   样本 N：对最终自然语言回答进行监督
+   ```
+
+   每条拆分样本都包含从 System Prompt、用户问题到当前决策之前的全部工具调用和 Observation，使模型能够根据此前发生的真实过程预测下一步应该做什么。训练时配合 loss mask 只对每条拆分样本最后的 assistant 消息算 loss，前面的 System、User、历史 Assistant 和 Tool 消息都设置为 `-100`。
+
+   另外，拆分后工具决策样本远多于最终回答样本，如果完全按照原始比例训练，最终回答能力的训练占比不足，模型会更偏向调用工具，容易陷入工具调用的死循环。所以需要对最终回答样本进行长尾过采样，平衡两类样本的学习比例。
+
+以上就是构造数据集的全部流程。数据全部来自 Qwen3-Max 在真实 Agent 中的成功轨迹，Qwen3-32B 学习的是 Teacher 的行为，所以这是一种**行为蒸馏**。
+
+有了数据集，开始对 Student，也就是Qwen3-32B 进行训练，我这里也是用的常规的 LoRA 来进行微调。没啥好说的，就说下只监督目标 Assistant 消息的这个 Loss Mask的实现思路和我踩的一个坑点吧。
+
+这个 Loss Mask 我是用前缀差分法实现的，基本思路就是：分别使用 Qwen Chat Template 编码完整对话，以及去掉末尾目标 Assistant 后的前缀对话，然后对两段 Token 序列逐个扫描公共前缀，定位目标 Assistant 内容真正开始的位置。公共前缀以及非目标部分的 Label 全部置为 `-100`，只有目标 Assistant 对应的 Token 参与 Loss 计算。
+
+```
+完整序列：
+[SYSTEM][USER][ASSISTANT₁][TOOL₁][可能不同的尾部 Token][ASSISTANT₂目标]
+└─────────────────公共前缀───────┘                    └────训练目标───┘
+
+前缀序列：
+[SYSTEM][USER][ASSISTANT₁][TOOL₁][可能不同的尾部 Token]
+└─────────────────公共前─────────┘
+                                 ↑
+                          从这里开始出现分叉
+
+Labels：
+[-100][-100][-100][-100][目标 Token ID]
 ```
 
-#### POST /nl2sql
+坑点就出在这个“目标 Assistant 从哪里开始”的边界上。最开始我想当然地认为，既然前缀对话只是比完整对话少了最后一条 Assistant 消息，那么 `prefix_ids` 的长度就应该等于目标 Assistant 在 `full_ids` 中的起始位置。因此，第一版实现直接把 `len(prefix_ids)` 作为 Loss Mask 的分界点。
 
-- **用途**：将单条自然语言查询交给 `NL2SQL` Agent 执行。
-- **请求体**：
+```
+start = len(prefix_ids)
 
-```json
-{"query":"查询昨天各站点最大雨量","session_id":"user-42"}
+labels[:start] = -100
+labels[start:] = full_ids[start:]
 ```
 
-- **返回体**：
+但实际验证时发现这个认为并不总是成立。Qwen Chat Template 会根据某条消息是否位于对话末尾，对边界附近的特殊 Token、换行和消息结束标记进行不同处理。也就是说，分别编码前缀对话和完整对话后，`prefix_ids` 不一定是 `full_ids` 严格意义上的完整前缀。这就会导致 Loss Mask 发生偏移：有时目标 Assistant 开头的一部分 Token 被错误屏蔽，有时又会把前一条消息的结束标记、换行符等边界 Token 错误地计入 Loss。这个问题很隐蔽，训练代码可以正常运行，Loss 也会正常下降，但模型实际学习到的监督范围已经错了。
 
-```json
-{"output":"...查询结果文本...","session_id":"user-42"}
+后面我也是使用过程中发现不对劲，专门写了一个 Mask 检查脚本，把参与 Loss 的 Token 解码出来逐条检查，才发现边界存在偏移。解决办法是不再直接使用 `len(prefix_ids)`，而是逐 Token 比较 `prefix_ids` 和 `full_ids`，找到两者的最长公共前缀：
+
+```
+common = 0
+
+for prefix_token, full_token in zip(prefix_ids, full_ids):
+    if prefix_token != full_token:
+        break
+    common += 1
+
+labels[:common] = -100
+labels[common:] = full_ids[common:]
 ```
 
-- **请求示例**：
+这样，即使 Chat Template 改写了前缀末尾，也可以从两段 Token 真正开始分叉的位置生成 Mask。
 
-```bash
-curl -X POST http://127.0.0.1:8001/nl2sql \
-  -H "Content-Type: application/json" \
-  -d "{\"query\": \"查询昨天各站点最大雨量\"}"
+## 032本地部署
+
+完成微调后，将 Qwen3-32B 通过 SGLang 部署为本地推理服务。SGLang 提供 OpenAI 兼容接口，上层系统只需要将原来指向云端模型的 `base_url` 和模型名称切换到本地服务。部署时需要启用适配 Qwen3 的 Tool Call Parser，模型输出才能够被解析成结构化的 `tool_calls`。
+
+NL2SQL 的 System Prompt 中包含较长的数据库 Schema，而一次查询通常包含多轮模型调用。如果每一轮都重新计算整段 Schema，会产生大量重复的 Prefill 开销。所以部署时可以利用 SGLang 的 Prefix Cache 复用前缀，将固定部分置于 Prompt 前部，减少重复 Prefill 带来的延迟。
+
+```
+固定前缀：系统指令 + 工具定义 + 当前 Schema
+变化部分：对话历史 + 用户问题 + 工具返回结果
 ```
 
-### 7.2 主流程 WebSocket 接口
+# 最后
 
-服务默认地址：`ws://localhost:8080`
+ok，以上就是我在开发这个报告生成智能体时的全部思路了。这篇文章基本是我手写的，只有很少的地方用 AI 进行了辅助，在当前这个浮躁的时代太多 AI 生成的通篇废话文学了，我希望输出的是一些个人真实实践经验和见解，也希望各种推送里少出现一些纯 AI 文。
 
-- **用途**：接收一条用户问题，执行完整主流程，并持续回传阶段状态和最终结果。
-- **输入格式**：未配置 `REPORT_WS_API_KEY` 时兼容纯文本；正式客户端建议发送带会话 ID 的 JSON。配置密钥后，每条消息都必须携带 `api_key`：
+这是我的第一个完整 Agent 项目，虽然整个项目谈不上多么完善，但它让我完整经历了一个 Agent 从需求分析、架构设计、具体开发、效果优化，再到私有化部署的全过程，也算是一次很有价值的实践。从最开始单纯相信大模型的能力，以为只需要写一些Prompt串连起来，到后来逐步补上 Schema 解析、字段文档检索、图谱路径规划、SQL 安全校验、执行反馈、轨迹蒸馏等步骤，整个过程确实花了很多时间。
 
-```json
-{"query":"生成今天的水情日报","session_id":"user-42","api_key":"your-key"}
-```
+目前这套方案仍然存在不少可以继续优化的地方，比如复杂查询的准确率、业务规则的维护成本、Teacher 轨迹的覆盖度，以及本地模型在不同类型查询上的泛化能力。后续如果有新的实践和优化，我也会继续记录。
 
-- **事件类型**：
-  `start`：收到用户输入，准备开始执行。
-  `stage`：某个节点完成，包含轻量状态摘要。
-  `final`：流程结束，返回最终报告和辅助信息。
-  `error`：执行出错。
-
-- **`stage` 事件示例**：
-
-```json
-{
-  "type": "stage",
-  "stage": "nl2sql",
-  "status": "completed",
-  "state": {
-    "iterations": 1,
-    "meaning": "query",
-    "template_name": null,
-    "report_type": null,
-    "time": "2026-03-22",
-    "region": null,
-    "query_tasks_count": 0,
-    "current_query": null,
-    "remaining_queries": 0,
-    "results_count": 1,
-    "warnings_count": 0,
-    "errors_count": 0,
-    "done": false
-  }
-}
-```
-
-- **`final` 事件示例**：
-
-```json
-{
-  "type": "final",
-  "final_report": "...最终报告或查询结果...",
-  "state": {
-    "iterations": 2,
-    "meaning": "report",
-    "template_name": "日报",
-    "report_type": "日报",
-    "time": "2026-03-23",
-    "region": "四川省",
-    "query_tasks_count": 4,
-    "current_query": null,
-    "remaining_queries": 0,
-    "results_count": 4,
-    "warnings_count": 0,
-    "errors_count": 0,
-    "done": true
-  },
-  "warnings": [],
-  "errors": [],
-  "evidence_summary": [],
-  "outline": []
-}
-```
-
-## 八、总结
-
-本项目面向水文业务场景，构建了一套从自然语言需求到数据查询、再到报告生成的完整链路。其中，`NL2SQL` 子系统是核心能力：通过 `schema` 解析、字段说明检索、业务规则检索和 路径规划等机制，为大模型生成 SQL 提供了多层约束，降低了直接生成 SQL 时常见的字段误解、表关联错误和业务口径偏差问题。
-
-在此基础上，系统进一步将报告生成拆分为“模板规划 + 查询执行 + 结果检查 + 约束式写作”几个阶段，使最终输出不仅能够生成文本，还能够保留查询证据、风险提示和失败信息，具备较好的可追溯性、可解释性和工程可用性。整体上，本项目实现了从“能查”到“查得对、查得稳”、再到“能基于查询结果生成报告”的一体化能力。
-
-需要说明的是，当前项目所依赖的 Agent 实现框架整体上仍基于较早期的`LangGraph/LangChain` **0.3** 版本生态，虽然已经能够满足当前功能落地，但在工具编排能力、上下文管理、可观测性、模块复用和开发范式上，与目前最新的 Agent 开发环境相比仍有一定差距。后续可进一步借鉴 最新的 Agent 开发思路，对系统进行升级优化，从而提升系统的可维护性、扩展性以及复杂场景下的开发效率。
-
+（现在我最大的感受是：Agent 开发的过程，它是一个对大模型的输出不断约束的过程。模型的输出是多变的、不稳定的，我们要做的就是通过各种方式，把这种不确定性限制在可控范围内。相比于传统后端开发，更需要思路灵活和发散，而不是丰富的工程经验。）

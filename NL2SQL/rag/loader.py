@@ -96,12 +96,9 @@ def parse_knowledge_from_db() -> list[dict]:
 
 def get_all_chunks() -> list[dict]:
     """
-    获取所有分块，包括 schema 分块和 knowledge 分块
+    读取 knowledge 表的业务规则分块。Schema 文档由 parse_schema_md_by_table 单独解析。
     """
     chunks = []
-
-    # 如果有 schema markdown 文件，可以在这里调用 parse_schema_md_by_table
-    # chunks.extend(parse_schema_md_by_table(schema_md_content))
 
     # 添加 knowledge 表的分块
     chunks.extend(parse_knowledge_from_db())

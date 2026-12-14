@@ -21,6 +21,7 @@ dependencies = [
   "neo4j>=5.28,<6",
   "openai>=1.95,<2",
   "py2neo>=2021.2.4",
+  "pydantic>=2.8,<3",
   "pymysql>=1.1,<2",
   "pyodbc>=5.2,<6",
   "python-dotenv>=1.1,<2",
@@ -53,22 +54,33 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["app_settings", "graph", "helper", "node", "report_writer", "state", "template_planner", "websocket_protocol"]
+py-modules = ["graph"]
 
 [tool.setuptools.packages.find]
-include = ["NL2SQL*"]
+include = ["report_agent", "NL2SQL", "NL2SQL.*", "experiments", "experiments.*", "templates"]
+
+[tool.setuptools.package-data]
+NL2SQL = ["docs/*.md", "knowledge_graph/*.json", "schema_cache/*.json", "waterknow.sql"]
+"experiments.finetune" = ["tools.json"]
+"experiments.finetune.data" = [
+  "seeds.example.jsonl", "train.jsonl", "validation.jsonl",
+  "eval_cases.jsonl", "hydrology.sqlite3", "DATASET.md",
+]
+"experiments.evaluation" = ["eval_cases.example.jsonl"]
+templates = ["*.md"]
 
 [tool.pytest.ini_options]
-testpaths = ["test", "NL2SQL/evaluation/tests", "NL2SQL/finetune/tests"]
+testpaths = ["tests"]
 addopts = "-q"
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+extend-exclude = [".local"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-"test/test_node_*.py" = ["E402"]
+"examples/*.py" = ["E402"]

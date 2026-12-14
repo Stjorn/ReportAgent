@@ -209,8 +209,8 @@ def _replace_graph_transactionally(graph: Graph, mschema_obj: MSchema) -> int:
 
 def build_schema_graph():
     """
-    从数据库读取表结构，构建 Neo4j 知识图谱
-    同时支持从 table_relations.json 加载人工外键关系
+    优先从缓存读取表结构，未命中时尝试连接数据库。
+    结合 table_relations.json 中的人工关联，在事务内替换当前命名空间的图谱。
     """
     # 连接 Neo4j
     graph = Graph(

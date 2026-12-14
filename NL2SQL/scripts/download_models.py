@@ -9,7 +9,7 @@ from typing import Any
 
 from huggingface_hub import snapshot_download
 
-from NL2SQL.config.settings import PACKAGE_ROOT
+from NL2SQL.config.settings import HF_MODEL_DIR, QWEN_MODEL_DIR
 
 
 def _sha256(path: Path) -> str:
@@ -58,7 +58,7 @@ def main() -> None:
         reports.append(
             download_model(
                 args.bge_repo,
-                PACKAGE_ROOT / "models" / "bge-small-zh",
+                HF_MODEL_DIR,
                 os.getenv("BGE_MODEL_REVISION") or None,
             )
         )
@@ -66,7 +66,7 @@ def main() -> None:
         reports.append(
             download_model(
                 args.qwen_repo,
-                PACKAGE_ROOT / "models" / "qwen3-0_6b",
+                QWEN_MODEL_DIR,
                 os.getenv("QWEN_MODEL_REVISION") or None,
             )
         )
